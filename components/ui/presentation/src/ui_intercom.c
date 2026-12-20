@@ -5,8 +5,8 @@
 
 static lv_obj_t *s_scr;
 static lv_obj_t *s_status_dot, *s_status_text, *s_peer_text;
-static lv_obj_t *s_big_state, *s_big_hint, *s_phrase, *s_flash;
-static lv_obj_t *s_hist[4];       /* visible history rows */
+static lv_obj_t *s_big_state, *s_big_hint, *s_flash;
+static lv_obj_t *s_hist[IC_HISTORY_MAX];   /* one row per history entry */
 static ui_intercom_state_t s_state = UI_IC_SEARCHING;
 static bool s_active;
 
@@ -56,14 +56,14 @@ void ui_intercom_open(void) {
     s_big_hint = ui_theme_text(s_scr, "说话", 70, 132, 100, &ui_font_caption, UI_MUTED);
     lv_obj_set_style_text_align(s_big_hint, LV_TEXT_ALIGN_CENTER, 0);
 
-    /* Recent voice history (4 visible rows). */
+    /* Recent voice history: one row per entry, all fit on one screen. */
     ui_theme_text(s_scr, "最近语音", 14, 198, 100, &ui_font_caption, UI_MUTED);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < IC_HISTORY_MAX; ++i) {
         s_hist[i] = ui_theme_text(s_scr, "—", 14, 216 + i * 16, 212,
                                   &ui_font_caption, UI_MUTED);
     }
-    s_phrase = ui_theme_text(s_scr, "↑ 快捷短语：在吗？", 14, 282, 212,
-                             &ui_font_caption, UI_GOLD);
+    ui_theme_text(s_scr, "按住 OK 说话  ·  长按 ↑ 退出", 14, 288, 212,
+                  &ui_font_caption, UI_MUTED);
     s_flash = ui_theme_text(s_scr, "", 14, 168, 212, &ui_font_caption, UI_ACCENT);
     lv_obj_set_style_text_align(s_flash, LV_TEXT_ALIGN_CENTER, 0);
 
@@ -79,14 +79,15 @@ void ui_intercom_close(void) {
 bool ui_intercom_active(void) { return s_active; }
 
 ui_intercom_key_t ui_intercom_key(int index, bool is_long, bool is_release) {
-    /* index: 0=UP, 1=DOWN, 2=OK (matches hal button order in this repo). */
+    /* index: 0=UP, 1=DOWN, 2=OK (matches hal button order in this repo).
+     * OK is PTT-only: long-pressing while talking must NOT leave the page.
+     * Leaving is bound to a long press of UP instead. */
     if (index == 2) {
-        if (is_long) return UI_IC_KEY_BACK;
+        if (is_long) return UI_IC_KEY_NONE;   /* ignore: keep talking, no exit */
         if (is_release) return UI_IC_KEY_PTT_UP;
         return UI_IC_KEY_PTT_DOWN;
     }
-    if (index == 0) return UI_IC_KEY_PHRASE;
-    if (index == 1) return UI_IC_KEY_HISTORY;
+    if (index == 0 && is_long) return UI_IC_KEY_BACK;
     return UI_IC_KEY_NONE;
 }
 
@@ -118,13 +119,12 @@ void ui_intercom_set_state(ui_intercom_state_t state, const char *peer_nickname)
     lv_obj_set_style_text_color(s_big_state, c, 0);
 }
 
-void ui_intercom_show_history(const ic_history_item_t *items, size_t count, size_t selected) {
+void ui_intercom_show_history(const ic_history_item_t *items, size_t count) {
     if (!s_active) return;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < IC_HISTORY_MAX; ++i) {
         char buf[IC_TEXT_MAX + 16];
-        size_t idx = (size_t)i + selected;
-        if (items && idx < count) {
-            const ic_history_item_t *it = &items[idx];
+        if (items && (size_t)i < count) {
+            const ic_history_item_t *it = &items[i];
             const char *arrow = it->dir == IC_DIR_OUT ? "我 ›" : "‹ 他";
             snprintf(buf, sizeof buf, "%s %s（%us）", arrow, it->text,
                      (unsigned)(it->duration_ms / 1000u));
@@ -136,13 +136,6 @@ void ui_intercom_show_history(const ic_history_item_t *items, size_t count, size
         }
         lv_label_set_text(s_hist[i], buf);
     }
-}
-
-void ui_intercom_show_phrase(const char *phrase) {
-    if (!s_active || !phrase) return;
-    char buf[IC_TEXT_MAX + 16];
-    snprintf(buf, sizeof buf, "↑ 快捷短语：%s", phrase);
-    lv_label_set_text(s_phrase, buf);
 }
 
 void ui_intercom_flash(const char *text) {

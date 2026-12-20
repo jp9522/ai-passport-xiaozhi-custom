@@ -142,20 +142,21 @@ static void test_history(void) {
     assert(h.count == 0);
     assert(ic_history_get(&h, 0) == NULL);
 
-    /* Push 7 entries; newest-first ordering. */
-    for (unsigned i = 0; i < 7; ++i) {
+    /* Push fewer than capacity; newest-first ordering. */
+    unsigned partial = IC_HISTORY_MAX - 1;
+    for (unsigned i = 0; i < partial; ++i) {
         ic_history_item_t it;
         memset(&it, 0, sizeof it);
         it.seq = (uint16_t)(i + 1);
         ic_history_push(&h, &it);
     }
-    assert(h.count == 7);
-    assert(ic_history_get(&h, 0)->seq == 7);
-    assert(ic_history_get(&h, 6)->seq == 1);
-    assert(ic_history_get(&h, 7) == NULL); /* out of range guard */
+    assert(h.count == partial);
+    assert(ic_history_get(&h, 0)->seq == partial);
+    assert(ic_history_get(&h, partial - 1)->seq == 1);
+    assert(ic_history_get(&h, partial) == NULL); /* out of range guard */
 
-    /* Wrap past capacity: exactly the most recent 15 survive. */
-    for (unsigned i = 7; i < 25; ++i) {
+    /* Wrap past capacity: exactly the most recent IC_HISTORY_MAX survive. */
+    for (unsigned i = partial; i < 25; ++i) {
         ic_history_item_t it;
         memset(&it, 0, sizeof it);
         it.seq = (uint16_t)(i + 1);
@@ -163,7 +164,7 @@ static void test_history(void) {
     }
     assert(h.count == IC_HISTORY_MAX);
     assert(ic_history_get(&h, 0)->seq == 25);
-    assert(ic_history_get(&h, IC_HISTORY_MAX - 1)->seq == 11);
+    assert(ic_history_get(&h, IC_HISTORY_MAX - 1)->seq == 25 - (IC_HISTORY_MAX - 1));
     assert(ic_history_get(&h, IC_HISTORY_MAX) == NULL);
 
     ic_history_clear(&h);

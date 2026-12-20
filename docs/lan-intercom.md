@@ -7,7 +7,7 @@ An independent walkie-talkie page added to the `arraylee/ai-passport-xiaozhi-cus
 Two AI Passport devices on the same LAN talk to each other in **half-duplex** mode — no cloud, no PC, no extra server. Like a walkie-talkie: only one side speaks at a time. Hold OK to talk, release to send and start receiving.
 
 - **Entry**: XiaoZhi settings menu -> "Walkie-Talkie".
-- **Exit**: long-press OK on the intercom page to return to the XiaoZhi conversation.
+- **Exit**: long-press UP on the intercom page to return to the XiaoZhi conversation.
 - **All data stays on the LAN**; voice PCM and synchronized text are never uploaded.
 
 ## Controls
@@ -16,25 +16,26 @@ Two AI Passport devices on the same LAN talk to each other in **half-duplex** mo
 | --- | --- |
 | OK hold | Request the talk token, then capture and stream the microphone (shows "Talking") |
 | OK release | End the turn, send the release token, switch to "Listening" |
-| UP short | Cycle the quick phrase (Are you there? / Let's go / On my way / Copy / Can't hear / Hold on) |
-| UP long | Send the selected phrase as synchronized text |
-| DOWN short | Scroll the "recent voice" list |
-| OK long | Leave the intercom and return to XiaoZhi |
+| UP long | Leave the intercom and return to XiaoZhi |
+
+OK is PTT-only: long-pressing OK no longer leaves the page, so holding it while talking cannot trigger an accidental exit. Quick phrases have been removed; the page shows a persistent "Hold OK to talk  ·  Long-press UP to exit" hint at the bottom.
 
 While the peer speaks, its audio plays on the local speaker and its text appears in the history. The two devices discover each other on first use and pair 1:1; a peer silent for more than 6 seconds is considered offline and the page returns to searching.
 
-## Recent 15 voice items
+## Recent 4 voice items
 
-The page keeps a 15-entry ring buffer (`ic_history_t`). Each record holds direction (me/peer), peer ID, timestamp, duration and synchronized text.
+The page keeps a 4-entry ring buffer (`ic_history_t`). Each record holds direction (me/peer), peer ID, timestamp, duration and synchronized text. Capacity matches the four on-screen rows, so the whole list fits on one screen with no scrolling.
 
-**Trade-off**: the device has no PSRAM, so 15 segments of 16 kHz PCM cannot all stay in RAM. "Recent voice" therefore keeps a **text summary plus metadata** for browsing, not raw audio clips — consistent with a phone call log. Audio playback would require storing ADPCM-compressed clips in the `audio` partition (512 KB); that is a possible follow-up and is not implemented here.
+**Trade-off**: the device has no PSRAM, so buffered 16 kHz PCM cannot stay in RAM. "Recent voice" therefore keeps **text plus metadata** for browsing, not raw audio clips. This fork has no speech recognition (ASR), so entries from pure voice turns have **empty text** and show only direction and duration (`Me › (3s)`); only text messages received from the network carry real text. Adding speech-to-text would require an ASR engine (cloud or lightweight local model); audio playback would require ADPCM clips in the `audio` partition (512 KB). Neither is implemented here.
+
+History lives in RAM only: it is cleared on each entry into the intercom and is not preserved across reboots.
 
 ## Implementation
 
 ### Layers
 
 - **Protocol** `components/core/services/{include/services,src}/intercom_proto.*`
-  Pure logic: UDP frame encode/decode (magic/version/type/seq/device_id/payload/CRC16), anti-replay, half-duplex token state machine, 15-entry history ring, UTF-8-safe truncation. No ESP-IDF dependency.
+  Pure logic: UDP frame encode/decode (magic/version/type/seq/device_id/payload/CRC16), anti-replay, half-duplex token state machine, 4-entry history ring, UTF-8-safe truncation. No ESP-IDF dependency.
 - **Session** `components/core/services/{include/services,src}/intercom_session.*`
   Pure logic: discovery (broadcast HELLO), 1:1 pairing, heartbeat timeout, grant timeout, frame dispatch. Addresses are opaque 4-byte IPv4; transport is injected via callbacks.
 - **Net adapter** `components/app/src/intercom_net.c`
@@ -76,9 +77,9 @@ On entry the intercom takes the `s_audio_owner` mutex (mutually exclusive with X
 
 ```text
 Build:        PASS — merged image build/trae_card-full.bin (8 MB, flash from 0x0)
-Host tests:   13/13 PASS — new intercom_proto / intercom_session tests
-Font check:   PASS — all 63 new Chinese characters are in the GB2312 font
-Device tests: NOT RUN — no flashing, no two-device acceptance yet
+Host tests:   PASS — new intercom_proto / intercom_session tests (4-entry ring bounds)
+Font check:   PASS — all new Chinese characters are in the GB2312 font
+Device tests: PARTIAL — 1 device flashed, startup log clean; two-device acceptance pending
 ```
 
 Host tests cover both positive and negative paths: rejection of corrupt CRC/length/version/magic, replay and sequence wrap, token conflict/cancel/timeout/peer-loss, pairing that accepts only discovery frames, ring-buffer wrap and out-of-range guards, and UTF-8 truncation that never splits a multi-byte character. (A real UTF-8 truncation bug was found and fixed by these tests.)

@@ -131,10 +131,11 @@ const char *ic_turn_state_name(ic_turn_state_t s);
 /* ---- Recent voice history (ring buffer) --------------------------------
  * Stores metadata + synchronized text for the last IC_HISTORY_MAX voice
  * messages. Raw PCM is intentionally NOT retained: on ESP32-C3 (no PSRAM)
- * 15 messages x seconds of 16 kHz PCM cannot fit in RAM. The transcript +
- * duration + peer + timestamp give a browsable "recent voice" list, which is
- * what the UI renders. */
-#define IC_HISTORY_MAX 15
+ * buffered 16 kHz PCM cannot fit in RAM. The transcript + duration + peer +
+ * timestamp give a browsable "recent voice" list, which is what the UI renders.
+ * Capacity matches the four rows the page shows, so the whole list fits on
+ * one screen and no scrolling is needed. */
+#define IC_HISTORY_MAX 4
 #define IC_TEXT_MAX    96
 #define IC_NICK_MAX    24
 

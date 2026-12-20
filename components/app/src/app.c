@@ -1200,13 +1200,7 @@ static volatile bool s_intercom_active;
 static volatile bool s_ic_owns_audio;
 static uint32_t s_ic_error_until;        /* socket/bind failure: auto-close deadline */
 static ic_history_t s_ic_history;
-static size_t  s_ic_hist_scroll;          /* index of newest visible row */
-static unsigned s_ic_phrase_idx;
 static char    s_ic_peer_nick[IC_NICK_MAX];
-static const char *const IC_PHRASES[] = {
-    "在吗？", "出发吧", "马上到", "收到", "听不清", "稍等"
-};
-#define IC_PHRASE_COUNT (sizeof IC_PHRASES / sizeof IC_PHRASES[0])
 
 static void ic_refresh_ui(void) {
     if (!platform_lvgl_lock(100)) return;
@@ -1218,7 +1212,7 @@ static void ic_refresh_ui(void) {
         if (it) sorted[i] = *it;
     }
     ui_intercom_show_history(s_ic_history.count ? sorted : NULL,
-                             s_ic_history.count, s_ic_hist_scroll);
+                             s_ic_history.count);
     platform_lvgl_unlock();
 }
 
@@ -1235,7 +1229,6 @@ static void ic_on_message(void *ctx, ic_direction_t dir, const char *text,
     item.dir = dir;
     ic_text_copy(item.text, sizeof item.text, text ? text : "（语音）");
     ic_history_push(&s_ic_history, &item);
-    s_ic_hist_scroll = 0;
     ic_refresh_ui();
     (void)peer_online;
 }
@@ -1272,28 +1265,6 @@ static void intercom_button(int index, hal_btn_event_t e) {
         case UI_IC_KEY_PTT_UP:
             intercom_net_ptt(false);
             break;
-        case UI_IC_KEY_PHRASE:
-            if (e == HAL_BTN_CLICK) {
-                s_ic_phrase_idx = (s_ic_phrase_idx + 1) % IC_PHRASE_COUNT;
-                if (platform_lvgl_lock(100)) {
-                    ui_intercom_show_phrase(IC_PHRASES[s_ic_phrase_idx]);
-                    platform_lvgl_unlock();
-                }
-            } else if (e == HAL_BTN_LONG) {
-                /* long UP = send the currently chosen phrase */
-                intercom_net_send_text(IC_PHRASES[s_ic_phrase_idx]);
-                if (platform_lvgl_lock(100)) {
-                    ui_intercom_flash("已发送短语");
-                    platform_lvgl_unlock();
-                }
-            }
-            break;
-        case UI_IC_KEY_HISTORY:
-            if (e == HAL_BTN_CLICK && s_ic_history.count > 0) {
-                s_ic_hist_scroll = (s_ic_hist_scroll + 1) % s_ic_history.count;
-                ic_refresh_ui();
-            }
-            break;
         case UI_IC_KEY_BACK:
             if (intercom_net_running()) intercom_net_stop();
             else s_ic_error_until = 0;   /* error page: close next idle tick */
@@ -1319,8 +1290,6 @@ static void intercom_open(void *user) {
     s_ic_owns_audio = true;
 
     ic_history_init(&s_ic_history);
-    s_ic_hist_scroll = 0;
-    s_ic_phrase_idx = 0;
     s_ic_peer_nick[0] = '\0';
 
     uint8_t mac[6];
@@ -1361,7 +1330,6 @@ static void intercom_open(void *user) {
     if (platform_lvgl_lock(200)) {
         ui_intercom_open();
         ui_intercom_set_state(UI_IC_SEARCHING, NULL);
-        ui_intercom_show_phrase(IC_PHRASES[s_ic_phrase_idx]);
         ic_refresh_ui();
         platform_lvgl_unlock();
     }

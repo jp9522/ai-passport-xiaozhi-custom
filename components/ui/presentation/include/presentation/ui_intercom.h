@@ -21,9 +21,7 @@ typedef enum {
     UI_IC_KEY_NONE = 0,
     UI_IC_KEY_PTT_DOWN,   /* OK pressed  -> begin talk */
     UI_IC_KEY_PTT_UP,     /* OK released -> end talk */
-    UI_IC_KEY_PHRASE,     /* UP short    -> cycle/send quick phrase */
-    UI_IC_KEY_HISTORY,    /* DOWN short  -> scroll history */
-    UI_IC_KEY_BACK,       /* OK long     -> leave page */
+    UI_IC_KEY_BACK,       /* UP long     -> leave page */
 } ui_intercom_key_t;
 
 /* Create the page. All calls require LVGL context. */
@@ -36,10 +34,9 @@ ui_intercom_key_t ui_intercom_key(int index, bool is_long, bool is_release);
 
 /* Render state from the network layer. `peer` may be NULL when offline. */
 void ui_intercom_set_state(ui_intercom_state_t state, const char *peer_nickname);
-/* Append/refresh the recent-voice list (index 0 newest). */
-void ui_intercom_show_history(const ic_history_item_t *items, size_t count, size_t selected);
-/* Show the currently chosen quick phrase near the bottom. */
-void ui_intercom_show_phrase(const char *phrase);
+/* Append/refresh the recent-voice list (index 0 newest). All entries fit on
+ * one screen, so there is no scroll offset. */
+void ui_intercom_show_history(const ic_history_item_t *items, size_t count);
 /* One-line transient status (e.g. "已发送", "对方在线"). */
 void ui_intercom_flash(const char *text);
 
