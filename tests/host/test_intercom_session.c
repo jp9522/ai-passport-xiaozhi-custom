@@ -3,8 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static ic_addr_t A = {192,168,1,7};
-static ic_addr_t B = {192,168,1,9};
+static ic_addr_t A = {0x20,0x25,0x65,0x03,0x13,0xf0};
+static ic_addr_t B = {0x4c,0x11,0xae,0x2f,0x54,0x88};
 
 typedef struct { uint8_t types[16]; size_t n; const ic_addr_t *last_dst; } sink_t;
 static void emit(void *ctx, uint8_t type, const uint8_t *payload,
@@ -41,7 +41,7 @@ static void test_discovery_and_pairing(void) {
     f = make_frame(IC_T_HELLO, 2, 0xBBBBu, "卧室");
     assert(ic_session_on_frame(&s, &f, A, 200) == IC_T_HELLO);
     assert(s.peer.seen && s.peer.device_id == 0xBBBBu);
-    assert(!memcmp(s.peer.addr, A, 4));
+    assert(!memcmp(s.peer.addr, A, IC_PEER_ID_LEN));
     assert(!strcmp(s.peer.nickname, "卧室"));
     assert(ic_session_peer_online(&s, 200));
     assert(ic_session_peer_online(&s, 200 + IC_PEER_TIMEOUT_MS - 1));
@@ -76,7 +76,7 @@ static void test_replay_and_address_tracking(void) {
     /* Peer address can move (re-association) via a fresh frame. */
     ic_decoded_t move = make_frame(IC_T_PING, 12, 0xBBBBu, NULL);
     assert(ic_session_on_frame(&s, &move, B, 150) == IC_T_PING);
-    assert(!memcmp(s.peer.addr, B, 4));
+    assert(!memcmp(s.peer.addr, B, IC_PEER_ID_LEN));
 }
 
 static void test_turn_driven_by_frames(void) {

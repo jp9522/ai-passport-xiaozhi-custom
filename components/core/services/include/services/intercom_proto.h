@@ -29,12 +29,14 @@ extern "C" {
 #define IC_PAYLOAD_MAX  1024u
 #define IC_FRAME_MAX    (IC_HEADER_LEN + IC_PAYLOAD_MAX + IC_CRC_LEN)
 
-/* Voice frame: raw 16-bit little-endian mono PCM, 16 kHz, 20 ms = 320 samples
- * = 640 bytes. Kept well below IC_PAYLOAD_MAX. */
+/* Voice frame: raw 16-bit little-endian mono PCM, 16 kHz.
+ * Sized to fit an ESP-NOW packet in one shot: 110 samples = 220 bytes payload,
+ * plus 12-byte header + 2-byte CRC = 234 bytes, under the 250-byte ESP-NOW
+ * limit. No fragmentation on the ESP32-C3 (no PSRAM for reassembly). */
 #define IC_PCM_RATE     16000u
-#define IC_PCM_FRAME_SAMPLES 320u
+#define IC_PCM_FRAME_SAMPLES 110u
 #define IC_PCM_FRAME_BYTES   (IC_PCM_FRAME_SAMPLES * 2u)
-#define IC_PCM_PACKETS_PER_SEC (IC_PCM_RATE / IC_PCM_FRAME_SAMPLES) /* 50 */
+#define IC_PCM_PACKETS_PER_SEC (IC_PCM_RATE / IC_PCM_FRAME_SAMPLES) /* ~145 */
 
 typedef enum {
     IC_T_HELLO  = 1,  /* discovery broadcast; payload = nickname (utf-8) */

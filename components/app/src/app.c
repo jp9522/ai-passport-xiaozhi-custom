@@ -1194,13 +1194,19 @@ static void on_dock_action(int id, void *user) {
     }
 }
 
-/* ---------------- LAN walkie-talkie (independent overlay) ---------------- */
+/* ---------------- Walkie-talkie (independent overlay, ESP-NOW) ---------- */
 #if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
 static volatile bool s_intercom_active;
 static volatile bool s_ic_owns_audio;
-static uint32_t s_ic_error_until;        /* socket/bind failure: auto-close deadline */
+static volatile bool s_ic_pending_start; /* waiting for XiaoZhi to release Wi-Fi */
+static volatile bool s_ic_started_once;  /* network task has been started at least once */
+static volatile bool s_ic_cancel;        /* user pressed Back: abort pending start */
+static uint32_t s_ic_error_until;        /* ESP-NOW failure: auto-close deadline */
 static ic_history_t s_ic_history;
 static char    s_ic_peer_nick[IC_NICK_MAX];
+static intercom_net_config_t s_ic_cfg;   /* retained until delayed start */
+static char s_ic_nick[IC_NICK_MAX];      /* stable storage for cfg.nickname */
+static void ic_start_network(void);       /* idle-hook helper */
 
 static void ic_refresh_ui(void) {
     if (!platform_lvgl_lock(100)) return;
@@ -1266,8 +1272,13 @@ static void intercom_button(int index, hal_btn_event_t e) {
             intercom_net_ptt(false);
             break;
         case UI_IC_KEY_BACK:
-            if (intercom_net_running()) intercom_net_stop();
-            else s_ic_error_until = 0;   /* error page: close next idle tick */
+            if (s_ic_pending_start) {
+                s_ic_cancel = true;       /* abort before network comes up */
+            } else if (intercom_net_running()) {
+                intercom_net_stop();      /* task exit -> idle hook finalizes */
+            } else {
+                s_ic_error_until = 0;     /* error page: close next idle tick */
+            }
             break;
         default: break;
     }
@@ -1298,48 +1309,68 @@ static void intercom_open(void *user) {
         self_id = (uint32_t)mac[3] << 24 | (uint32_t)mac[4] << 16 |
                   (uint32_t)mac[5] << 8 | 0x5Au;
     }
-    char nick[IC_NICK_MAX] = "Passport";
-    if (s_profile.name[0]) ic_text_copy(nick, sizeof nick, s_profile.name);
+    ic_text_copy(s_ic_nick, sizeof s_ic_nick,
+                 s_profile.name[0] ? s_profile.name : "Passport");
 
-    intercom_net_config_t cfg = {
+    s_ic_cfg = (intercom_net_config_t){
         .audio = s_au.audio,
         .self_id = self_id,
-        .nickname = nick,
+        .nickname = s_ic_nick,
         .on_message = ic_on_message,
         .on_state = ic_on_state,
         .ctx = NULL,
     };
-    if (!intercom_net_start(&cfg)) {
-        ESP_LOGE(TAG, "对讲网络启动失败（端口被占用）");
-        if (platform_lvgl_lock(100)) {
-            ui_intercom_open();
-            ui_intercom_set_state(UI_IC_ERROR, NULL);
-            ui_intercom_flash("端口占用，请稍后重试");
-            platform_lvgl_unlock();
-        }
-        s_intercom_active = true;
-        s_ic_error_until = (uint32_t)(esp_timer_get_time() / 1000) + 3000;
-        return;
-    }
     s_intercom_active = true;
     s_ic_error_until = 0;
+    s_ic_pending_start = true;
+    s_ic_started_once = false;
+    s_ic_cancel = false;
 
-    /* Stop XiaoZhi cloud voice so it releases network/audio resources. */
+    /* Stop XiaoZhi first: its worker deinitializes Wi-Fi on exit. ESP-NOW
+     * owns Wi-Fi afterwards, so we must wait for xiaozhi_stopped() before
+     * bringing it up (done in the idle hook via ic_start_network). */
     xiaozhi_stop();
 
     if (platform_lvgl_lock(200)) {
         ui_intercom_open();
         ui_intercom_set_state(UI_IC_SEARCHING, NULL);
+        ui_intercom_flash("正在启动…");
         ic_refresh_ui();
         platform_lvgl_unlock();
     }
-    ESP_LOGI(TAG, "局域网对讲已开启");
+    ESP_LOGI(TAG, "对讲页已开启，等待小智释放 Wi-Fi");
+}
+
+/* Called from the app idle hook once XiaoZhi has fully released Wi-Fi. */
+static void ic_start_network(void) {
+    s_ic_pending_start = false;
+    if (!intercom_net_start(&s_ic_cfg)) {
+        ESP_LOGE(TAG, "对讲 ESP-NOW 启动失败");
+        if (platform_lvgl_lock(100)) {
+            ui_intercom_set_state(UI_IC_ERROR, NULL);
+            ui_intercom_flash("启动失败，请重试");
+            platform_lvgl_unlock();
+        }
+        s_ic_error_until = (uint32_t)(esp_timer_get_time() / 1000) + 3000;
+        return;
+    }
+    s_ic_started_once = true;
+    if (platform_lvgl_lock(100)) {
+        ui_intercom_set_state(UI_IC_SEARCHING, NULL);
+        platform_lvgl_unlock();
+    }
+    ESP_LOGI(TAG, "对讲 ESP-NOW 已启动");
 }
 
 /* Called from app main loop after the net task signals it has stopped. */
 static void intercom_finalize(void) {
     if (!s_intercom_active) return;
     s_intercom_active = false;
+    s_ic_pending_start = false;
+    s_ic_started_once = false;
+    s_ic_cancel = false;
+    /* net_stop blocks until the task exits; the task releases ESP-NOW and
+     * Wi-Fi before returning, so XiaoZhi can reclaim them below. */
     intercom_net_stop();
     if (s_ic_owns_audio) {
         (void)hal_audio_set_out_mute(s_au.audio, false);
@@ -1352,7 +1383,7 @@ static void intercom_finalize(void) {
     }
     /* Restore the XiaoZhi page after the intercom overlay. */
     app_plays_reopen_xiaozhi();
-    ESP_LOGI(TAG, "局域网对讲已关闭");
+    ESP_LOGI(TAG, "对讲已关闭");
 }
 
 #endif // PERIPH_BUTTON && PERIPH_AUDIO
@@ -2046,8 +2077,22 @@ static void idle_check_cb(void *arg) {
     if (s_intercom_active) {
         note_activity();
         uint32_t now_ic = (uint32_t)(esp_timer_get_time() / 1000);
-        if (!intercom_net_running() &&
-            (s_ic_error_until == 0 || (int32_t)(now_ic - s_ic_error_until) >= 0)) {
+        /* User pressed Back while waiting for Wi-Fi: abort the pending start. */
+        if (s_ic_pending_start && s_ic_cancel) {
+            s_ic_pending_start = false;
+            intercom_finalize();
+            return;
+        }
+        /* Delayed start: wait until XiaoZhi has released Wi-Fi before ESP-NOW
+         * claims it. Bounded so a stuck worker can't leave us hanging. */
+        if (s_ic_pending_start && xiaozhi_stopped()) {
+            ic_start_network();
+        }
+        /* Finalize when: (a) a started network has since exited (user pressed
+         * Back), or (b) the error page deadline elapsed. Never while pending. */
+        if (!s_ic_pending_start && !intercom_net_running() &&
+            ((s_ic_started_once && s_ic_error_until == 0) ||
+             (s_ic_error_until != 0 && (int32_t)(now_ic - s_ic_error_until) >= 0))) {
             intercom_finalize();
         }
         return;

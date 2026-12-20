@@ -1,6 +1,6 @@
 // components/services/include/services/intercom_session.h
-// Peer discovery + session bookkeeping for the LAN walkie-talkie.
-// Platform-agnostic: addresses are opaque 4-byte IPv4, transport via callbacks.
+// Peer discovery + session bookkeeping for the walkie-talkie.
+// Platform-agnostic: addresses are opaque 6-byte MACs, transport via callbacks.
 // Kept separate from intercom_proto so it can be host-tested end to end.
 #pragma once
 #include "services/intercom_proto.h"
@@ -12,12 +12,12 @@
 extern "C" {
 #endif
 
-#define IC_SESSION_PORT        8766u   /* UDP port on every device */
+#define IC_SESSION_PORT        8766u   /* legacy: kept for wire compat, unused by ESP-NOW */
 #define IC_PEER_TIMEOUT_MS     6000u   /* consider peer gone after this */
 #define IC_HELLO_INTERVAL_MS   2000u
 #define IC_PTT_GRANT_TIMEOUT   3000u
-#define IC_PEER_ID_LEN         4u
-typedef uint8_t ic_addr_t[IC_PEER_ID_LEN]; /* big-endian IPv4, e.g. 192.168.1.7 */
+#define IC_PEER_ID_LEN         6u
+typedef uint8_t ic_addr_t[IC_PEER_ID_LEN]; /* WiFi MAC, e.g. 20:25:65:03:13:f0 */
 
 typedef struct {
     uint32_t device_id;

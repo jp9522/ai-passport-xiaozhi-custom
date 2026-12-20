@@ -1,14 +1,16 @@
-# LAN Walkie-Talkie Play
+# Walkie-Talkie Play — ESP-NOW peer-to-peer
 
 An independent walkie-talkie page added to the `arraylee/ai-passport-xiaozhi-custom` fork (`jp9522/ai-passport-xiaozhi-custom`). Branch: `feature/lan-intercom`.
 
 ## What it is
 
-Two AI Passport devices on the same LAN talk to each other in **half-duplex** mode — no cloud, no PC, no extra server. Like a walkie-talkie: only one side speaks at a time. Hold OK to talk, release to send and start receiving.
+Two AI Passport devices talk to each other in **half-duplex** mode over **ESP-NOW** (Espressif's 2.4 GHz private protocol) — **no router, no provisioning, no cloud, no PC, no server**. Like a real walkie-talkie: open the intercom page and the devices discover each other automatically. Only one side speaks at a time. Hold OK to talk, release to send and start receiving.
 
 - **Entry**: XiaoZhi settings menu -> "Walkie-Talkie".
 - **Exit**: long-press UP on the intercom page to return to the XiaoZhi conversation.
-- **All data stays on the LAN**; voice PCM and synchronized text are never uploaded.
+- **Fully off-network**: voice PCM and synchronized text travel directly between the two devices, through no network equipment and never to the Internet.
+
+> Note: since v2 the transport changed from LAN UDP broadcast to ESP-NOW. The old "network error" root cause was that entering the intercom page triggered XiaoZhi's exit flow, which deinitialized Wi-Fi; the new version lets the intercom own Wi-Fi exclusively after XiaoZhi fully releases it (STA mode, no AP association), removing that conflict entirely.
 
 ## Controls
 
@@ -20,7 +22,7 @@ Two AI Passport devices on the same LAN talk to each other in **half-duplex** mo
 
 OK is PTT-only: long-pressing OK no longer leaves the page, so holding it while talking cannot trigger an accidental exit. Quick phrases have been removed; the page shows a persistent "Hold OK to talk  ·  Long-press UP to exit" hint at the bottom.
 
-While the peer speaks, its audio plays on the local speaker and its text appears in the history. The two devices discover each other on first use and pair 1:1; a peer silent for more than 6 seconds is considered offline and the page returns to searching.
+While the peer speaks, its audio plays on the local speaker and its text appears in the history. The two devices discover each other via broadcast HELLO when the intercom page opens and pair 1:1 by MAC; a peer silent for more than 6 seconds is considered offline and the page returns to searching. Pairing is automatic — no configuration and no shared router required.
 
 ## Recent 4 voice items
 
@@ -35,15 +37,15 @@ History lives in RAM only: it is cleared on each entry into the intercom and is 
 ### Layers
 
 - **Protocol** `components/core/services/{include/services,src}/intercom_proto.*`
-  Pure logic: UDP frame encode/decode (magic/version/type/seq/device_id/payload/CRC16), anti-replay, half-duplex token state machine, 4-entry history ring, UTF-8-safe truncation. No ESP-IDF dependency.
+  Pure logic: frame encode/decode (magic/version/type/seq/device_id/payload/CRC16), anti-replay, half-duplex token state machine, 4-entry history ring, UTF-8-safe truncation. No ESP-IDF dependency.
 - **Session** `components/core/services/{include/services,src}/intercom_session.*`
-  Pure logic: discovery (broadcast HELLO), 1:1 pairing, heartbeat timeout, grant timeout, frame dispatch. Addresses are opaque 4-byte IPv4; transport is injected via callbacks.
+  Pure logic: discovery (broadcast HELLO), 1:1 pairing, heartbeat timeout, grant timeout, frame dispatch. Addresses are opaque 6-byte MACs; transport is injected via callbacks.
 - **Net adapter** `components/app/src/intercom_net.c`
-  ESP32 platform layer: lwIP UDP socket (port 8766), broadcast/unicast, a FreeRTOS task, mic capture and speaker playback.
+  ESP32 platform layer: **ESP-NOW** transport (broadcast-MAC discovery, unicast-MAC data), exclusive Wi-Fi lifecycle (STA mode, no AP association), a FreeRTOS task, mic capture and speaker playback, and an RX ring so the callback never blocks.
 - **Page** `components/ui/presentation/src/ui_intercom.c`
   An LVGL page reusing the shared theme fonts and colors.
 - **Assembly** `components/app/src/app.c`
-  Intercom overlay: on entry it stops XiaoZhi, takes exclusive audio and starts the net task; on exit it releases everything and restarts XiaoZhi. Keys are intercepted at the top of `on_btn_raw` because PTT needs raw PRESS/RELEASE/LONG events.
+  Intercom overlay: on entry it stops XiaoZhi, waits for `xiaozhi_stopped()` (Wi-Fi released), then takes exclusive audio and starts ESP-NOW; on exit it releases network/Wi-Fi and restarts XiaoZhi. Keys are intercepted at the top of `on_btn_raw` because PTT needs raw PRESS/RELEASE/LONG events.
 
 ### Half-duplex token
 
@@ -56,7 +58,7 @@ REQUESTING + peer REQ -> both back off to IDLE (simultaneous-press resolution)
 LISTENING + local press -> BUSY; re-request after peer releases
 ```
 
-### UDP frame
+### Frame format (carried over ESP-NOW)
 
 Little-endian, `magic=0x4943 'IC'`, `version=1`:
 
@@ -65,9 +67,11 @@ Little-endian, `magic=0x4943 'IC'`, `version=1`:
 [10..11] payload_len  [12 .. 12+N) payload  [12+N .. 13+N) CRC16
 ```
 
-Types: HELLO / HELLO_ACK / PTT_REQ / PTT_GRANT / PTT_RELEASE / PCM / TEXT / PING / PONG / BYE. Voice is 16 kHz / 16-bit / mono, 20 ms per frame (320 samples = 640 bytes). CRC16/CCITT-FALSE; seq increments per device for anti-replay.
+Types: HELLO / HELLO_ACK / PTT_REQ / PTT_GRANT / PTT_RELEASE / PCM / TEXT / PING / PONG / BYE. Voice is 16 kHz / 16-bit / mono, **110 samples = 220 bytes per frame** — plus a 12-byte header and 2-byte CRC = 234 bytes, under the **250-byte ESP-NOW single-packet limit**, so no fragmentation/reassembly is done on the C3. CRC16/CCITT-FALSE; seq increments per device for anti-replay.
 
-`device_id` derives from the last three STA MAC bytes plus `0x5A`; two devices differ naturally, and our own broadcast echo is ignored.
+**Addresses are 6-byte MACs**: broadcast HELLO goes to `FF:FF:FF:FF:FF:FF`, then unicast to the peer MAC after discovery (lazy peer add). `device_id` derives from the last three STA MAC bytes plus `0x5A`; two devices differ naturally, and our own broadcast echo is ignored.
+
+**Channel**: ESP-NOW rides the Wi-Fi radio but does not associate an AP, acquire an IP, or use the TCP/IP stack. While active, the intercom owns Wi-Fi exclusively (STA mode, driver only); on exit it deinitializes and hands it back to XiaoZhi. The intercom **pins 2.4 GHz channel 1** at startup (both broadcast and unicast peers bind to it), so the two devices converge on channel 1 even if they were previously provisioned onto different AP channels.
 
 ### Audio ownership
 
@@ -77,19 +81,19 @@ On entry the intercom takes the `s_audio_owner` mutex (mutually exclusive with X
 
 ```text
 Build:        PASS — merged image build/trae_card-full.bin (8 MB, flash from 0x0)
-Host tests:   PASS — new intercom_proto / intercom_session tests (4-entry ring bounds)
+Host tests:   PASS — intercom_proto / intercom_session tests (4-entry ring bounds, 6-byte MAC)
 Font check:   PASS — all new Chinese characters are in the GB2312 font
-Device tests: PARTIAL — 1 device flashed, startup log clean; two-device acceptance pending
+Device tests: pending — flash both devices, then accept ESP-NOW discovery / PTT / audio
 ```
 
 Host tests cover both positive and negative paths: rejection of corrupt CRC/length/version/magic, replay and sequence wrap, token conflict/cancel/timeout/peer-loss, pairing that accepts only discovery frames, ring-buffer wrap and out-of-range guards, and UTF-8 truncation that never splits a multi-byte character. (A real UTF-8 truncation bug was found and fixed by these tests.)
 
 ### Unverified / risks
 
-- **No two-device acceptance**: discovery latency, audio quality, echo, speaker volume and key feel all need two physical devices.
-- **Broadcast reachability**: some routers enable AP isolation, which blocks inter-device UDP; disable isolation or switch to multicast (not handled here).
-- **Wi-Fi required**: entering the intercom requires an STA connection; otherwise the net task shows an error state that can be dismissed.
-- **No authentication**: any LAN device that knows port 8766 can send frames. Fine for home/lab, not for untrusted networks.
+- **No two-device acceptance**: ESP-NOW discovery latency, audio quality, echo, speaker volume and key feel all need two physical devices.
+- **Channel**: the intercom pins 2.4 GHz channel 1, so both devices align automatically; if channel 1 is congested, this can be made configurable later.
+- **No authentication**: any device in ESP-NOW range can send frames. Fine for home/lab, not for untrusted environments.
+- **Range**: roughly tens of meters line-of-sight; walls attenuate significantly.
 - **OTA**: this is a custom fork build; restoring the official firmware later requires the upstream installer flow.
 
 ## Build

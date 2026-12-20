@@ -1,14 +1,16 @@
-# 局域网对讲（Walkie-Talkie）玩法
+# 对讲（Walkie-Talkie）玩法 — ESP-NOW 点对点
 
 基于 `arraylee/ai-passport-xiaozhi-custom` fork（`jp9522/ai-passport-xiaozhi-custom`）新增的**独立对讲页面**。分支：`feature/lan-intercom`。
 
 ## 它是什么
 
-两台同局域网的 AI Passport 设备之间，做**半双工本地对讲**——不经过云端、不需要电脑、不需要额外服务器。像对讲机：同一时刻只有一方说话，按住 OK 说话，松开即发送并开始接收。
+两台 AI Passport 设备之间，用 **ESP-NOW**（乐鑫 2.4 GHz 私有协议）做**半双工点对点对讲**——**不需要路由器、不需要配网、不经过云端、不需要电脑或服务器**。像真对讲机：开机进对讲页即可自动发现对方，同一时刻只有一方说话，按住 OK 说话，松开即发送并开始接收。
 
 - **入口**：小智设置菜单 →「局域网对讲」。
 - **退出**：对讲页**长按 ↑（上键）**返回小智对话。
-- **数据全部在局域网内**，语音 PCM 与同步文字都不上传公网。
+- **完全离网**：语音 PCM 与同步文字都在两台设备间直传，不经过任何网络设备，也不上传公网。
+
+> 注：v2 起传输层从 UDP 局域网广播改为 ESP-NOW。旧版的「网络异常」根因是进入对讲页时小智退出流程把 Wi-Fi 一起 deinit 了；新版由对讲层在小智完全释放后独占 Wi-Fi（仅 STA 模式、不连 AP），彻底消除该冲突。
 
 ## 交互
 
@@ -20,7 +22,7 @@
 
 说明：OK 键只对 PTT 生效，**长按 OK 不再退出**（避免按住说话久了被误判为退出）。快捷短语功能已移除，页面底部常驻"按住 OK 说话 · 长按 ↑ 退出"提示。
 
-对方说话时，语音从本机扬声器实时播放，文字同步显示在历史列表。两台设备**第一次开机互相发现**后会记住对方（固定 1:1 配对）；对端掉线超过 6 秒视为离线，重新回到搜索态。
+对方说话时，语音从本机扬声器实时播放，文字同步显示在历史列表。两台设备**进入对讲页后通过广播 HELLO 自动互相发现**并记住对方（固定 1:1 配对）；对端掉线超过 6 秒视为离线，重新回到搜索态。配对按 MAC 自动完成，无需配置、无需同一路由器。
 
 ## 最近 4 条语音
 
@@ -35,15 +37,15 @@
 ### 分层
 
 - **协议层** `components/core/services/{include/services,src}/intercom_proto.*`
-  纯逻辑：UDP 帧编解码（magic/version/type/seq/device_id/payload/CRC16）、防重放、半双工令牌状态机、4 项历史环形缓冲、UTF-8 安全截断。无 ESP-IDF 依赖。
+  纯逻辑：帧编解码（magic/version/type/seq/device_id/payload/CRC16）、防重放、半双工令牌状态机、4 项历史环形缓冲、UTF-8 安全截断。无 ESP-IDF 依赖。
 - **会话层** `components/core/services/{include/services,src}/intercom_session.*`
-  纯逻辑：设备发现（广播 HELLO）、1:1 配对、心跳超时、令牌超时、帧调度。地址用 4 字节 IPv4 表示，收发通过回调注入。
+  纯逻辑：设备发现（广播 HELLO）、1:1 配对、心跳超时、令牌超时、帧调度。地址用 6 字节 MAC 表示，收发通过回调注入。
 - **网络适配** `components/app/src/intercom_net.c`
-  ESP32 平台层：lwIP UDP socket（端口 8766）、广播/单播、FreeRTOS 任务、麦克风采集与扬声器播放。
+  ESP32 平台层：**ESP-NOW** 收发（广播 MAC 发现、单播 MAC 通信）、Wi-Fi 独占生命周期（STA 模式不连 AP）、FreeRTOS 任务、麦克风采集与扬声器播放、RX 环形缓冲（回调不阻塞）。
 - **页面** `components/ui/presentation/src/ui_intercom.c`
   LVGL 独立页面，复用主题字体与配色。
 - **总装** `components/app/src/app.c`
-  对讲覆盖层：进入时停小智、独占音频、起网络任务；退出时释放资源并重启小智。按键在 `on_btn_raw` 最前面被对讲拦截（PTT 需要 PRESS/RELEASE/LONG 原始事件）。
+  对讲覆盖层：进入时停小智 → 等 `xiaozhi_stopped()`（Wi-Fi 释放）→ 独占音频 + 起 ESP-NOW；退出时释放网络/Wi-Fi 并重启小智。按键在 `on_btn_raw` 最前面被对讲拦截（PTT 需要 PRESS/RELEASE/LONG 原始事件）。
 
 ### 半双工令牌
 
@@ -56,7 +58,7 @@ REQUESTING 收到对端 REQ -> 双方各退让到 IDLE（同时按下的冲突�
 LISTENING 时本地按下 -> BUSY；对端释放后重新进入 REQUESTING
 ```
 
-### UDP 帧
+### 帧格式（承载于 ESP-NOW）
 
 小端序，`magic=0x4943 'IC'`，`version=1`：
 
@@ -65,9 +67,11 @@ LISTENING 时本地按下 -> BUSY；对端释放后重新进入 REQUESTING
 [10..11] payload_len  [12 .. 12+N) payload  [12+N .. 13+N) CRC16
 ```
 
-类型：HELLO / HELLO_ACK / PTT_REQ / PTT_GRANT / PTT_RELEASE / PCM / TEXT / PING / PONG / BYE。语音为 16 kHz / 16 bit / 单声道，20 ms 一帧（320 采样 = 640 字节）。CRC16/CCITT-FALSE，seq 每设备自增、防重放。
+类型：HELLO / HELLO_ACK / PTT_REQ / PTT_GRANT / PTT_RELEASE / PCM / TEXT / PING / PONG / BYE。语音为 16 kHz / 16 bit / 单声道，**每帧 110 采样 = 220 字节**——加 12 字节头 + 2 字节 CRC = 234 字节，控制在 **ESP-NOW 单包 250 字节上限**内，C3 上不做分片重组。CRC16/CCITT-FALSE，seq 每设备自增、防重放。
 
-`device_id` 由 STA MAC 后三字节派生（`mac[3..5] + 0x5A`），两台不同设备天然不同；自己的广播回环会被忽略。
+**地址用 6 字节 MAC**：广播 HELLO 发往 `FF:FF:FF:FF:FF:FF`，发现后改为按对端 MAC 单播（lazy add peer）。`device_id` 由 STA MAC 后三字节派生（`mac[3..5] + 0x5A`），两台不同设备天然不同；自己的广播回环会被忽略。
+
+**通道**：ESP-NOW 依附 Wi-Fi 射频但不关联 AP、不获取 IP、不走 TCP/IP 栈。对讲期间 Wi-Fi 由对讲层独占（STA 模式仅启动驱动），退出时 deinit 交还小智。对讲启动时**显式固定 2.4 GHz 信道 1**（广播/单播 peer 均绑定该信道），所以两台设备即使此前配网锁到不同信道，进对讲也会自动对齐到信道 1。
 
 ### 音频占用
 
@@ -77,19 +81,19 @@ LISTENING 时本地按下 -> BUSY；对端释放后重新进入 REQUESTING
 
 ```text
 Build:        PASS — 合并固件 build/trae_card-full.bin（8 MB，从 0x0 刷写）
-Host tests:   PASS — 新增 intercom_proto / intercom_session 测试（含 4 项环形缓冲边界）
+Host tests:   PASS — intercom_proto / intercom_session 测试（含 4 项环形缓冲边界、6 字节 MAC 地址）
 Font check:   PASS — 新增汉字全部在 GB2312 字库内
-Device tests: PARTIAL — 1 台已刷写、开机日志正常；双机对讲未验收
+Device tests: 待验收 — 两台刷写新版后实测 ESP-NOW 自动发现 / PTT / 音频
 ```
 
 主机测试覆盖正反两面：帧的 CRC/长度/版本/魔数损坏拒绝、重放与回绕序号、半双工令牌的冲突/取消/超时/掉线、配对的"仅发现帧可建立对端"、4 项环形缓冲的包裹与越界、UTF-8 截断不切断多字节字符。（UTF-8 截断曾有一个真实 bug，正是被这组测试抓出并修正。）
 
 ### 未验证 / 风险
 
-- **真机双机对讲未验收**：发现时延、音频质量、回声、扬声器音量、按键手感都需要两台设备实测。
-- **广播可达性**：部分路由器开启 AP 隔离会阻断设备间 UDP；此时需关闭隔离或改用组播，本次未处理。
-- **Wi-Fi 依赖**：进入对讲要求 STA 已连接；未连接时网络任务显示"网络异常"，可返回。
-- **无鉴权**：局域网内任何知道端口 8766 的设备都能发帧。适合家庭/实验室，不适合不可信网络。
+- **真机双机对讲未验收**：ESP-NOW 发现时延、音频质量、回声、扬声器音量、按键手感都需要两台设备实测。
+- **信道**：对讲固定 2.4 GHz 信道 1，两台自动对齐；若周边信道 1 干扰严重，后续可做成可配置。
+- **无鉴权**：ESP-NOW 广播范围内任何设备都能发帧。适合家庭/实验室，不适合不可信环境。
+- **距离**：ESP-NOW 视环境约数十米，墙体衰减明显。
 - **OTA**：这是 fork 上的自定义固件，后续恢复官方版本需走原仓库 installer 的刷机流程。
 
 ## 构建

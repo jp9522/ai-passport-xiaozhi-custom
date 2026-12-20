@@ -1,33 +1,51 @@
 // components/app/src/intercom_net.c
+// ESP-NOW transport for the walkie-talkie: device-to-device over 2.4 GHz,
+// no router, no AP, no Internet. Wi-Fi is owned exclusively while the
+// intercom page is active and released on exit.
 #include "app/intercom_net.h"
 #include "services/intercom_session.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_now.h"
+#include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "lwip/sockets.h"
-#include "lwip/netdb.h"
-#include <errno.h>
 #include <string.h>
-#include <stdlib.h>
 
 static const char *TAG = "ic_net";
+
+static const uint8_t IC_BCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+/* Inbound frames are copied in the ESP-NOW RX callback (which must stay
+ * short) into a small ring, then drained by the intercom task. */
+#define RX_RING_LEN 16
+typedef struct {
+    uint8_t  data[IC_FRAME_MAX];
+    uint16_t len;
+    uint8_t  src[6];
+} rx_item_t;
 
 typedef struct {
     intercom_net_config_t cfg;
     ic_session_t session;
-    int sock;
     TaskHandle_t task;
     volatile bool run;
     volatile bool ptt_down;
     ic_net_state_t state;
-    /* current utterance assembly */
+    volatile bool now_ready;      /* ESP-NOW initialized + Wi-Fi started */
+    volatile bool wifi_inited;    /* we called esp_wifi_init */
+    volatile bool wifi_started;   /* we called esp_wifi_start */
     char   cur_text[IC_TEXT_MAX];
     uint16_t cur_frames;
     uint32_t cur_start_ms;
     uint8_t  tx_buf[IC_FRAME_MAX];
     int16_t  pcm[IC_PCM_FRAME_SAMPLES];
+    /* RX ring (single producer = RX callback, single consumer = task) */
+    rx_item_t rx[RX_RING_LEN];
+    volatile unsigned rx_head;
+    volatile unsigned rx_tail;
+    uint32_t rx_overflow;
 } ic_net_t;
 
 static ic_net_t S;
@@ -40,34 +58,113 @@ static void set_state(ic_net_t *n, ic_net_state_t st) {
     if (n->cfg.on_state) n->cfg.on_state(n->cfg.ctx, st);
 }
 
-static void fill_addr(ic_addr_t out, const struct sockaddr_in *in) {
-    const uint8_t *b = (const uint8_t *)&in->sin_addr.s_addr;
-    out[0] = b[0]; out[1] = b[1]; out[2] = b[2]; out[3] = b[3];
+/* ---- Wi-Fi / ESP-NOW lifecycle ---------------------------------------
+ * The intercom owns Wi-Fi while active. We bring up ONLY the driver in STA
+ * mode (no AP association, no IP needed) because ESP-NOW rides on the
+ * Wi-Fi radio. This must happen after XiaoZhi has fully released Wi-Fi. */
+static bool wifi_now_up(ic_net_t *n) {
+    wifi_init_config_t icfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t e = esp_wifi_init(&icfg);
+    if (e != ESP_OK && e != ESP_ERR_WIFI_INIT_STATE) {
+        ESP_LOGE(TAG, "esp_wifi_init 失败: %d", e);
+        return false;
+    }
+    n->wifi_inited = true;
+    e = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (e != ESP_OK) { ESP_LOGE(TAG, "set_mode 失败: %d", e); return false; }
+    e = esp_wifi_start();
+    if (e != ESP_OK && e != ESP_ERR_WIFI_STATE) {
+        ESP_LOGE(TAG, "esp_wifi_start 失败: %d", e);
+        return false;
+    }
+    n->wifi_started = true;
+    /* Pin a fixed channel so both devices converge even if they were
+     * previously provisioned onto different AP channels. */
+    e = esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+    if (e != ESP_OK) ESP_LOGW(TAG, "set_channel 失败: %d（尝试继续）", e);
+
+    e = esp_now_init();
+    if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) {
+        ESP_LOGE(TAG, "esp_now_init 失败: %d", e);
+        return false;
+    }
+    /* ESP-NOW requires the broadcast MAC in the peer table before we can
+     * send discovery HELLO frames. */
+    esp_now_peer_info_t bpeer;
+    memset(&bpeer, 0, sizeof bpeer);
+    memcpy(bpeer.peer_addr, IC_BCAST_MAC, 6);
+    bpeer.channel = 1;             /* fixed intercom channel */
+    bpeer.ifidx = ESP_IF_WIFI_STA;
+    bpeer.encrypt = false;
+    if (!esp_now_is_peer_exist(IC_BCAST_MAC)) {
+        e = esp_now_add_peer(&bpeer);
+        if (e != ESP_OK && e != ESP_ERR_ESPNOW_EXIST) {
+            ESP_LOGE(TAG, "添加广播 peer 失败: %d", e);
+            return false;
+        }
+    }
+    n->now_ready = true;
+    ESP_LOGI(TAG, "Wi-Fi/ESP-NOW 就绪（STA 模式，不连路由器）");
+    return true;
 }
 
-/* Emit callback: serialize and send. dst=NULL means subnet broadcast. */
+static void wifi_now_down(ic_net_t *n) {
+    if (n->now_ready) {
+        esp_now_deinit();
+        n->now_ready = false;
+    }
+    if (n->wifi_started) {
+        esp_wifi_stop();
+        n->wifi_started = false;
+    }
+    if (n->wifi_inited) {
+        esp_wifi_deinit();
+        n->wifi_inited = false;
+    }
+    ESP_LOGI(TAG, "Wi-Fi/ESP-NOW 已释放");
+}
+
+/* ---- ESP-NOW RX ------------------------------------------------------ */
+static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+    ic_net_t *n = &S;
+    if (!n->run || !info || !data || len <= 0) return;
+    unsigned next = (n->rx_head + 1u) % RX_RING_LEN;
+    if (next == n->rx_tail) { n->rx_overflow++; return; }  /* full: drop */
+    rx_item_t *it = &n->rx[n->rx_head];
+    size_t copy = (size_t)len < sizeof it->data ? (size_t)len : sizeof it->data;
+    memcpy(it->data, data, copy);
+    it->len = (uint16_t)copy;
+    memcpy(it->src, info->src_addr, 6);
+    n->rx_head = next;
+}
+
+/* ---- Emit ------------------------------------------------------------ */
+/* dst=NULL -> broadcast; otherwise unicast to the 6-byte MAC. */
 static void emit(void *ctx, uint8_t type, const uint8_t *payload,
                  size_t len, const ic_addr_t *dst) {
     ic_net_t *n = (ic_net_t *)ctx;
     size_t frame_len = ic_session_build(&n->session, type, payload, len,
                                         n->tx_buf, sizeof n->tx_buf);
-    if (!frame_len) return;
-    struct sockaddr_in to;
-    memset(&to, 0, sizeof to);
-    to.sin_family = AF_INET;
-    to.sin_port = htons(IC_SESSION_PORT);
+    if (!frame_len || !n->now_ready) return;
+    const uint8_t *mac = dst ? (const uint8_t *)dst : IC_BCAST_MAC;
+
+    /* Lazy peer registration: ESP-NOW requires the destination in its peer
+     * table before unicast. Broadcast needs no peer entry. */
     if (dst) {
-        to.sin_addr.s_addr = (uint32_t)dst[0] | ((uint32_t)dst[1] << 8) |
-                             ((uint32_t)dst[2] << 16) | ((uint32_t)dst[3] << 24);
-    } else {
-        to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        esp_now_peer_info_t peer;
+        memset(&peer, 0, sizeof peer);
+        memcpy(peer.peer_addr, mac, 6);
+        peer.channel = 1;          /* fixed intercom channel */
+        peer.ifidx = ESP_IF_WIFI_STA;
+        peer.encrypt = false;
+        if (!esp_now_is_peer_exist(mac)) {
+            if (esp_now_add_peer(&peer) != ESP_OK) return;
+        }
     }
-    (void)sendto(n->sock, n->tx_buf, frame_len, 0,
-                 (struct sockaddr *)&to, sizeof to);
-    ++n->session.frames_tx;
+    esp_err_t e = esp_now_send(mac, n->tx_buf, frame_len);
+    if (e == ESP_OK) ++n->session.frames_tx;
 }
 
-/* Send a turn-control frame to the current peer (no-op if none). */
 static void send_turn(ic_net_t *n, uint8_t type) {
     if (!ic_session_peer_online(&n->session, now_ms())) return;
     emit(n, type, NULL, 0, &n->session.peer.addr);
@@ -88,20 +185,22 @@ static void intercom_task(void *arg) {
 
     while (n->run) {
         uint32_t t = now_ms();
-        /* 1) Drain inbound datagrams. */
+        /* 1) Drain inbound frames from the RX ring. */
         bool got_any = false;
-        for (int i = 0; i < 16; ++i) {
+        while (n->rx_tail != n->rx_head) {
+            rx_item_t *it = &n->rx[n->rx_tail];
             uint8_t pkt[IC_FRAME_MAX];
-            struct sockaddr_in from;
-            socklen_t flen = sizeof from;
-            int r = recvfrom(n->sock, pkt, sizeof pkt, MSG_DONTWAIT,
-                             (struct sockaddr *)&from, &flen);
-            if (r <= 0) break;
+            uint16_t plen = it->len;
+            uint8_t src[6];
+            memcpy(pkt, it->data, plen);
+            memcpy(src, it->src, 6);
+            n->rx_tail = (n->rx_tail + 1u) % RX_RING_LEN;
             got_any = true;
+
             ic_decoded_t f;
-            if (!ic_frame_decode(pkt, (size_t)r, &f)) { ++n->session.frames_dropped; continue; }
+            if (!ic_frame_decode(pkt, plen, &f)) { ++n->session.frames_dropped; continue; }
             ic_addr_t addr;
-            fill_addr(addr, &from);
+            memcpy(addr, src, IC_PEER_ID_LEN);
             uint8_t type = ic_session_on_frame(&n->session, &f, addr, t);
 
             if (type == IC_T_PCM && ic_turn_is_listening(&n->session.turn)) {
@@ -162,57 +261,48 @@ static void intercom_task(void *arg) {
         } else {
             /* 4) Periodic maintenance: HELLO / keepalive / timers. */
             ic_session_tick(&n->session, t, emit, n);
-            vTaskDelay(pdMS_TO_TICKS(got_any ? 5 : 20));
+            vTaskDelay(pdMS_TO_TICKS(got_any ? 2 : 15));
         }
 
-        /* 5) Reflect state to UI. Wi-Fi down overrides everything. */
+        /* 5) Reflect state to UI. ESP-NOW readiness gates everything. */
         ic_net_state_t st;
-        if (esp_wifi_sta_get_ap_info(NULL) != ESP_OK) {
-            st = IC_NET_ERROR;
-        } else if (ic_turn_is_talking(&n->session.turn))        st = IC_NET_TALKING;
-        else if (ic_turn_is_listening(&n->session.turn)) st = IC_NET_LISTENING;
+        if (!n->now_ready)                                   st = IC_NET_ERROR;
+        else if (ic_turn_is_talking(&n->session.turn))       st = IC_NET_TALKING;
+        else if (ic_turn_is_listening(&n->session.turn))     st = IC_NET_LISTENING;
         else if (ic_session_peer_online(&n->session, now_ms())) st = IC_NET_CONNECTED;
         else st = IC_NET_SEARCHING;
         set_state(n, st);
     }
 
-    close(n->sock);
-    n->sock = -1;
+    wifi_now_down(n);
     n->task = NULL;
-    ESP_LOGI(TAG, "对讲任务退出 tx=%u rx=%u drop=%u",
-             n->session.frames_tx, n->session.frames_rx, n->session.frames_dropped);
+    ESP_LOGI(TAG, "对讲任务退出 tx=%u rx=%u drop=%u ovf=%u",
+             n->session.frames_tx, n->session.frames_rx,
+             n->session.frames_dropped, n->rx_overflow);
     vTaskDelete(NULL);
 }
 
+/* Bring up Wi-Fi/ESP-NOW, then start the worker. Called from the plays
+ * worker AFTER XiaoZhi is confirmed stopped (Wi-Fi fully released). */
 bool intercom_net_start(const intercom_net_config_t *config) {
     if (!config || !config->audio || intercom_net_running()) return false;
     memset(&S, 0, sizeof S);
     S.cfg = *config;
-    S.sock = -1;
     S.state = IC_NET_IDLE;
     ic_session_init(&S.session, config->self_id, config->nickname);
 
-    S.sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (S.sock < 0) { ESP_LOGE(TAG, "socket 失败"); return false; }
-    int broadcast = 1;
-    (void)setsockopt(S.sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof broadcast);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(IC_SESSION_PORT);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(S.sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
-        ESP_LOGE(TAG, "bind 失败 errno=%d", errno);
-        close(S.sock); S.sock = -1; return false;
+    if (!wifi_now_up(&S)) { wifi_now_down(&S); return false; }
+    if (esp_now_register_recv_cb(on_recv) != ESP_OK) {
+        ESP_LOGE(TAG, "注册接收回调失败");
+        wifi_now_down(&S);
+        return false;
     }
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
-    (void)setsockopt(S.sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 
     S.run = true;
     if (xTaskCreate(intercom_task, "intercom", 6144, &S, 5, &S.task) != pdPASS) {
         ESP_LOGE(TAG, "任务创建失败");
         S.run = false;
-        close(S.sock); S.sock = -1;
+        wifi_now_down(&S);
         return false;
     }
     return true;
@@ -222,8 +312,6 @@ void intercom_net_stop(void) {
     if (!S.run) return;
     S.run = false;
     S.ptt_down = false;
-    /* Wait (bounded) for the task to close the socket and clear S.task, so the
-     * caller can safely release the audio mutex right after this returns. */
     for (int i = 0; i < 100 && S.task != NULL; ++i) {
         vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -238,9 +326,7 @@ bool intercom_net_peer_nickname(char *buf, size_t cap) {
     return true;
 }
 
-void intercom_net_ptt(bool down) {
-    S.ptt_down = down;
-}
+void intercom_net_ptt(bool down) { S.ptt_down = down; }
 void intercom_net_send_text(const char *text) {
     if (!text || !intercom_net_running()) return;
     size_t len = strlen(text);

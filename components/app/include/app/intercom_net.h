@@ -1,7 +1,8 @@
 // components/app/include/app/intercom_net.h
-// ESP32 platform adapter for the LAN walkie-talkie. Owns the UDP socket and
-// a single task that drives discovery, half-duplex PTT, PCM streaming and
-// synchronized text. Injects audio/network capabilities from the app layer.
+// ESP32 platform adapter for the walkie-talkie. Owns ESP-NOW and a single
+// task that drives discovery, half-duplex PTT, PCM streaming and synchronized
+// text, entirely device-to-device over 2.4 GHz (no router / AP / Internet).
+// Wi-Fi is initialized in STA mode (no association) and released on exit.
 #pragma once
 #include "hal/hal_audio.h"
 #include "services/intercom_proto.h"
@@ -18,7 +19,7 @@ typedef enum {
     IC_NET_CONNECTED,   /* peer online, idle */
     IC_NET_TALKING,     /* we hold the token, capturing mic */
     IC_NET_LISTENING,   /* peer holds token, playing PCM */
-    IC_NET_ERROR,       /* Wi-Fi down / audio unavailable */
+    IC_NET_ERROR,       /* ESP-NOW not ready / audio unavailable */
 } ic_net_state_t;
 
 typedef struct {
@@ -34,10 +35,11 @@ typedef struct {
     void *ctx;
 } intercom_net_config_t;
 
-/* Start the UDP task. Requires Wi-Fi STA to be up (caller checks).
- * Returns true if the task was created. Idempotent while running. */
+/* Bring up ESP-NOW (Wi-Fi STA, no association) and start the task. Caller
+ * must ensure XiaoZhi has fully released Wi-Fi first. Returns true if the
+ * task was created. Idempotent while running. */
 bool intercom_net_start(const intercom_net_config_t *config);
-/* Stop the task, close the socket, release audio. Nonblocking; the task
+/* Stop the task, deinit ESP-NOW and release Wi-Fi. Nonblocking; the task
  * finishes within one loop iteration (<=50 ms). */
 void intercom_net_stop(void);
 bool intercom_net_running(void);
