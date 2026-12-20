@@ -43,7 +43,9 @@ void ic_session_init(ic_session_t *s, uint32_t self_id, const char *nickname);
 
 /* Process a decoded, CRC-valid frame from addr. Returns the logical message
  * type that the caller should react to (e.g. play PCM, show text), or
- * IC_T_PING for a pure keepalive. Replay and unknown peers are filtered here. */
+ * IC_T_PING for a pure keepalive. A peer unknown so far is only created by
+ * HELLO / HELLO_ACK / PING (control frames); replay and payload frames from
+ * strangers are filtered here. */
 uint8_t ic_session_on_frame(ic_session_t *s, const ic_decoded_t *f,
                             const ic_addr_t addr, uint32_t now_ms);
 

@@ -29,9 +29,18 @@ uint8_t ic_session_on_frame(ic_session_t *s, const ic_decoded_t *f,
 
     bool is_peer = s->peer.seen && f->device_id == s->peer.device_id;
     if (!is_peer) {
-        /* Accept a new peer only from discovery frames. This prevents a stray
-         * PCM/text packet from hijacking the pairing slot. */
-        if (f->type != IC_T_HELLO && f->type != IC_T_HELLO_ACK) return 0;
+        /* Accept a new peer from discovery (HELLO) or from a keepalive PING.
+         * A PING is only sent to peers that already consider us online, so it
+         * proves the sender exists even when its own HELLO never reached us
+         * (one-sided reception would otherwise stay asymmetric forever: the
+         * online side stops broadcasting HELLO and only unicasts PING).
+         * Payload-bearing frames (PCM/TEXT/turn) still cannot open a slot. */
+        if (f->type != IC_T_HELLO && f->type != IC_T_HELLO_ACK &&
+            f->type != IC_T_PING) return 0;
+        /* Fixed 1:1 pairing: while the paired peer is live, discovery frames
+         * from any other device are ignored so a third unit cannot take the
+         * slot. Re-pairing is only allowed after the peer times out. */
+        if (s->peer.seen && ic_session_peer_online(s, now_ms)) return 0;
         s->peer.seen = true;
         s->peer.device_id = f->device_id;
         memcpy(s->peer.addr, addr, IC_PEER_ID_LEN);
@@ -83,8 +92,10 @@ size_t ic_session_tick(ic_session_t *s, uint32_t now_ms,
             ++emitted;
         }
         if (online && (uint32_t)(now_ms - s->last_hello_ms) >= IC_HELLO_INTERVAL_MS * 2u) {
-            /* Keepalive unicast to known peer. */
-            emit(ctx, IC_T_PING, NULL, 0, &s->peer.addr);
+            /* Keepalive unicast to known peer. Carries our nickname so a peer
+             * that only ever hears this PING still learns who we are. */
+            emit(ctx, IC_T_PING, (const uint8_t *)s->nickname,
+                 strlen(s->nickname), &s->peer.addr);
             s->last_hello_ms = now_ms;
             ++emitted;
         }

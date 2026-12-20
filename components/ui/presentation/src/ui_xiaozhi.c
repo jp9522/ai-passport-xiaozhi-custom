@@ -541,6 +541,7 @@ static void render(void) {
     if (X.view.phase == XZ_WELCOME) {
       center(text(XZ_T("Hi, I'm FoloToy XiaoZhi", "hi，我是FoloToy的小智"), 14, 205, 212, PASSPORT_XIAOZHI_EN ? &ui_font_body : &ui_font_title, XZ_UI_INK));
       center(text(XZ_T("Press OK to set up Wi-Fi", "短按右下键配置网络"), 14, 234, 212, &ui_font_body, XZ_UI_MUTED));
+      center(text(XZ_T("Hold UP for walkie-talkie", "长按上键进入对讲（无需联网）"), 14, 252, 212, &ui_font_caption, XZ_UI_MUTED));
       if (XZ_INSTALLER_ENTRY_ENABLED)
         center(text(XZ_T("Hold OK to switch plays", "长按右下键可用手机装玩法"), 14, 252, 212, &ui_font_caption, XZ_UI_MUTED));
       control(XZ_T("Set Up Wi-Fi", "配置网络"), 0, 1, 274);
@@ -768,11 +769,27 @@ static ui_xz_action_t begin_update_check(void) {
   render();
   return UI_XZ_UPDATE;
 }
+// Phases in which the settings menu cannot be reached (Wi-Fi/cloud not ready
+// or the setup portal is up), yet the walkie-talkie must still be launchable
+// because ESP-NOW needs no network at all.
+static bool direct_intercom_phase(xz_phase_t p) {
+  return p == XZ_WELCOME || p == XZ_SETUP || p == XZ_ERROR ||
+         p == XZ_RECONNECT_WIFI || p == XZ_WIFI || p == XZ_CLOUD ||
+         p == XZ_BIND || p == XZ_OFF;
+}
+
 ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
   if (!X.root)
     return UI_XZ_NONE;
-  if (key == UI_PLAY_UP_HOLD)
-    return XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE && X.installer_state == XZ_INSTALLER_READY ? UI_XZ_ENTER_INSTALLER : UI_XZ_NONE;
+  if (key == UI_PLAY_UP_HOLD) {
+    if (XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE && X.installer_state == XZ_INSTALLER_READY)
+      return UI_XZ_ENTER_INSTALLER;
+    /* Walkie-talkie needs no network at all: long-press UP opens it directly
+     * on pages where the settings menu is unreachable because Wi-Fi / cloud
+     * is not ready (unprovisioned welcome, setup portal, network errors). */
+    if (X.page == CHAT && direct_intercom_phase(X.view.phase)) return UI_XZ_INTERCOM;
+    return UI_XZ_NONE;
+  }
   if (X.page == UPDATE_PAGE) {
     if (X.view.phase == XZ_INSTALLING_UPDATE) return UI_XZ_NONE;
     bool result = X.view.phase == XZ_UPDATE_RESULT || X.view.phase == XZ_ERROR;

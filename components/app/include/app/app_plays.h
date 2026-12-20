@@ -42,6 +42,12 @@ bool app_plays_init(const app_plays_config_t *config);
 bool app_plays_open(int best); // LVGL context/lock required; does no IO.
 bool app_plays_open_xiaozhi(int best); // Same lock contract; queues normal startup.
 bool app_plays_reopen_xiaozhi(void);   // Re-publish XiaoZhi page after an overlay returns.
+/* Independent overlays (intercom) that own the radio (Wi-Fi/ESP-NOW) hold
+ * BLE parked: XiaoZhi's exit path would otherwise resume NimBLE, whose
+ * controller/DMA pools leave esp_wifi_init short of DMA-capable memory.
+ * hold=false hands BLE back to the normal XiaoZhi lifecycle (the next
+ * XiaoZhi stop restores it, or the overlay resumes it explicitly). */
+void app_plays_radio_hold(bool hold);
 bool app_plays_active(void);
 bool app_plays_clicker_active(void);
 bool app_plays_voice_busy(void);

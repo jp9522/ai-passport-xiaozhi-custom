@@ -282,7 +282,9 @@ static void button(const play_event_t *event) {
         ui_play_key_t key;
         if (index < 2 && kind == HAL_BTN_PRESS) {
             key = index == 0 ? UI_PLAY_UP : UI_PLAY_DOWN;
-        } else if (XZ_INSTALLER_ENTRY_ENABLED && index == 0 && kind == HAL_BTN_LONG) {
+        } else if (index == 0 && kind == HAL_BTN_LONG) {
+            // Long-press UP is a direct walkie-talkie entry on network-blocked
+            // pages (welcome/setup/error); ignored everywhere else.
             key = UI_PLAY_UP_HOLD;
         } else if (index == 2 && kind == HAL_BTN_PRESS) {
             xz_confirm_armed = true;
@@ -591,13 +593,21 @@ static void worker(void *arg) {
         }
     }
 }
+static atomic_bool radio_hold;
+static bool resume_radio_for_voice(void) {
+    // While an overlay (intercom) owns the radio, keep BLE parked so its
+    // NimBLE/controller memory stays free for esp_wifi_init.
+    if (atomic_load(&radio_hold)) return true;
+    return platform_ble_voice_resume();
+}
+void app_plays_radio_hold(bool hold) { atomic_store(&radio_hold, hold); }
 bool app_plays_init(const app_plays_config_t *config) {
     if (!config || queue) return false;
     C = *config;
     xz_config_t voice = {.audio = C.audio, .acquire_audio = C.acquire_audio,
         .release_audio = C.release_audio, .portal_activity = C.portal_activity,
         .pause_radio = platform_ble_voice_pause,
-        .resume_radio = platform_ble_voice_resume, .get_volume = C.get_volume,
+        .resume_radio = resume_radio_for_voice, .get_volume = C.get_volume,
         .set_volume = C.set_volume, .user = C.user, .get_brightness = C.get_brightness,
         .set_brightness = C.set_brightness};
     xiaozhi_init(&voice);

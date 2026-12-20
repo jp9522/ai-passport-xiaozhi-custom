@@ -123,6 +123,65 @@ static void test_tick_emits_hello_then_peer_lost(void) {
     assert(s.turn.state == IC_TURN_IDLE);
 }
 
+static void test_ping_from_unknown_pairs(void) {
+    /* One-sided reception: A heard B and went online; its HELLO never
+     * reached B, so A only unicasts keepalive PING to B. B must accept that
+     * PING as discovery, otherwise the pair is stuck (A online, B searching). */
+    ic_session_t a, b;
+    ic_session_init(&a, 0xAAAAu, "A");
+    ic_session_init(&b, 0xBBBBu, "B");
+
+    /* B broadcasts HELLO, A hears it and becomes online. */
+    ic_decoded_t hello_b = make_frame(IC_T_HELLO, 1, 0xBBBBu, "B");
+    assert(ic_session_on_frame(&a, &hello_b, B, 100) == IC_T_HELLO);
+    assert(ic_session_peer_online(&a, 100));
+
+    /* B never saw any HELLO from A: it is still searching. */
+    assert(!ic_session_peer_online(&b, 100));
+
+    /* A's keepalive PING (unicast, carries nickname) reaches B. */
+    ic_decoded_t ping_a = make_frame(IC_T_PING, 7, 0xAAAAu, "A");
+    assert(ic_session_on_frame(&b, &ping_a, A, 200) == IC_T_PING);
+    assert(b.peer.seen && b.peer.device_id == 0xAAAAu);
+    assert(!memcmp(b.peer.addr, A, IC_PEER_ID_LEN));
+    assert(!strcmp(b.peer.nickname, "A"));
+    assert(ic_session_peer_online(&b, 200));
+
+    /* Payload frames from a stranger still cannot open a pairing slot. */
+    ic_session_t c;
+    ic_session_init(&c, 0xCCCCu, "C");
+    ic_decoded_t txt = make_frame(IC_T_TEXT, 1, 0xDDDDu, "hi");
+    assert(ic_session_on_frame(&c, &txt, A, 100) == 0);
+    assert(!c.peer.seen);
+    ic_decoded_t pcm = make_frame(IC_T_PCM, 2, 0xDDDDu, NULL);
+    assert(ic_session_on_frame(&c, &pcm, A, 100) == 0);
+    assert(!c.peer.seen);
+}
+
+static void test_pairing_is_locked_while_peer_online(void) {
+    ic_session_t s;
+    ic_addr_t C = {0xAA,0xBB,0xCC,0xDD,0xEE,0xFF};
+    ic_session_init(&s, 0xAAAAu, "A");
+    ic_decoded_t hello = make_frame(IC_T_HELLO, 5, 0xBBBBu, "B");
+    assert(ic_session_on_frame(&s, &hello, A, 100) == IC_T_HELLO);
+
+    /* A third device's HELLO / PING cannot hijack a live pairing. */
+    ic_decoded_t intruder = make_frame(IC_T_HELLO, 1, 0xCCCCu, "C");
+    assert(ic_session_on_frame(&s, &intruder, C, 200) == 0);
+    assert(s.peer.device_id == 0xBBBBu);
+    assert(!memcmp(s.peer.addr, A, IC_PEER_ID_LEN));
+    assert(!strcmp(s.peer.nickname, "B"));
+    ic_decoded_t ping_c = make_frame(IC_T_PING, 2, 0xCCCCu, "C");
+    assert(ic_session_on_frame(&s, &ping_c, C, 300) == 0);
+    assert(s.peer.device_id == 0xBBBBu);
+
+    /* After the paired peer times out, another device may pair. */
+    uint32_t late = 100 + IC_PEER_TIMEOUT_MS + 50;
+    assert(ic_session_on_frame(&s, &intruder, C, late) == IC_T_HELLO);
+    assert(s.peer.device_id == 0xCCCCu);
+    assert(!memcmp(s.peer.addr, C, IC_PEER_ID_LEN));
+}
+
 static void test_build_sequence(void) {
     ic_session_t s;
     ic_session_init(&s, 0xAAAAu, "A");
@@ -139,7 +198,9 @@ int main(void) {
     test_replay_and_address_tracking();
     test_turn_driven_by_frames();
     test_tick_emits_hello_then_peer_lost();
+    test_ping_from_unknown_pairs();
+    test_pairing_is_locked_while_peer_online();
     test_build_sequence();
-    puts("Intercom session: pairing/replay/turn/timers/build passed");
+    puts("Intercom session: pairing/replay/turn/timers/build/ping-heal passed");
     return 0;
 }
