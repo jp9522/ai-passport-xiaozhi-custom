@@ -1,4 +1,5 @@
 #include "presentation/ui_xiaozhi.h"
+#include "presentation/ui_intercom.h"
 #include "presentation/ui_theme.h"
 #include "presentation/ui_official.h"
 #include "xz_theme.h"
@@ -47,6 +48,8 @@ enum { MENU_COUNT = sizeof settings_items / sizeof settings_items[0], UPDATE_ROW
 static struct {
   lv_obj_t *root, *previous, *portrait, *message, *badge, *title, *radio_meter, *update_dots;
   lv_obj_t *choice[MENU_COUNT], *caption[MENU_COUNT], *icon[MENU_COUNT], *volume_value, *volume_bar;
+  /* Intercom mode is drawn in place on this home page (no screen switch). */
+  lv_obj_t *ic_status, *ic_rows[IC_HISTORY_MAX];
   lv_timer_t *motion;
   ui_battery_icon_t battery;
   xz_view_t view;
@@ -56,6 +59,7 @@ static struct {
   xz_installer_status_t installer_state;
   uint32_t expression_at, blink_started, blink_delay;
   bool greeting, setting_error, welcome_drawn, official_dark, radio_started, installer_from_welcome, waiting_for_update;
+  bool ic_mode;                 /* home page currently shows the intercom layout */
   const xz_theme_t *installed;
 } X;
 static void welcome_drawn(lv_event_t *event) { (void)event; X.welcome_drawn = true; }
@@ -349,13 +353,107 @@ static void show_portrait(int y) {
   motion(X.motion);
   lv_timer_resume(X.motion);
 }
+static uint32_t ic_state_color(ui_intercom_state_t st) {
+  switch (st) {
+    case UI_IC_TALKING:   return 0xE7A185;
+    case UI_IC_LISTENING: return UI_ACCENT;
+    case UI_IC_ERROR:     return 0xE0463A;
+    case UI_IC_CONNECTED: return UI_GOLD;
+    default:              return XZ_UI_MUTED;
+  }
+}
+/* One status/hint line above the portrait: the current intercom state plus
+ * the only gesture that matters (hold OK to talk). A startup/error flash
+ * temporarily takes over the line. */
+static void ic_status_text(char *buf, size_t cap, ui_intercom_state_t st,
+                           const char *peer, const char *flash) {
+  if (flash && flash[0]) { snprintf(buf, cap, "%s", flash); return; }
+  switch (st) {
+    case UI_IC_CONNECTED:
+      if (peer && peer[0]) snprintf(buf, cap, "对端 %s · 按住OK说话", peer);
+      else snprintf(buf, cap, "在线待机 · 按住OK说话");
+      break;
+    case UI_IC_TALKING:   snprintf(buf, cap, "正在讲话 · 松开OK发送"); break;
+    case UI_IC_LISTENING: snprintf(buf, cap, "正在播放对方语音…"); break;
+    case UI_IC_ERROR:     snprintf(buf, cap, "网络异常 · 长按上键退出"); break;
+    default:              snprintf(buf, cap, "寻找对端…"); break;
+  }
+}
+/* A voice entry is shown as text: who, when, and either the synced text or
+ * the spoken duration (there is no local speech recognizer to fill words). */
+static void ic_row_text(char *buf, size_t cap, const ic_history_item_t *it) {
+  if (!it) { snprintf(buf, cap, "—"); return; }
+  unsigned sec = (unsigned)((it->duration_ms + 500u) / 1000u);
+  if (sec == 0 && it->duration_ms) sec = 1;
+  unsigned t = (unsigned)(it->ts_ms / 1000u);
+  const char *who = it->dir == IC_DIR_OUT ? "我" : "对方";
+  if (it->text[0] && strcmp(it->text, "（语音）") != 0)
+    snprintf(buf, cap, "%s %02u:%02u · %s", who, (t / 60u) % 100u, t % 60u, it->text);
+  else
+    snprintf(buf, cap, "%s %02u:%02u · 语音 %u秒", who, (t / 60u) % 100u, t % 60u, sec);
+}
+static void ic_sync_labels(void) {
+  if (!X.root || !X.ic_mode) return;
+  char buf[128];
+  ui_intercom_state_t st = ui_intercom_state();
+  const char *flash = ui_intercom_flash_text();
+  if (X.ic_status) {
+    ic_status_text(buf, sizeof buf, st, ui_intercom_peer(), flash ? flash : "");
+    lv_label_set_text(X.ic_status, buf);
+    uint32_t color = (flash && flash[0] && st != UI_IC_ERROR) ? XZ_UI_ACCENT : ic_state_color(st);
+    lv_obj_set_style_text_color(X.ic_status, lv_color_hex(color), 0);
+  }
+  size_t count = 0;
+  const ic_history_item_t *items = ui_intercom_history(&count);
+  for (int i = 0; i < IC_HISTORY_MAX; ++i) {
+    if (!X.ic_rows[i]) continue;
+    bool valid = items && (size_t)i < count;
+    ic_row_text(buf, sizeof buf, valid ? &items[i] : NULL);
+    lv_label_set_text(X.ic_rows[i], buf);
+    lv_obj_set_style_text_color(X.ic_rows[i],
+        lv_color_hex(valid && i == 0 ? XZ_UI_INK : XZ_UI_MUTED), 0);
+  }
+}
+/* Home page in intercom mode: same screen, same header and three bottom
+ * entries (对话 / 对讲 / 菜单); the bubble area turns into a text transcript
+ * of the recent voice messages while incoming audio plays automatically. */
+static void render_intercom(void) {
+  text("FoloToy", 16, 16, 72, &lv_font_montserrat_14, XZ_UI_ACCENT);
+  X.title = text(XZ_T("1:1 Intercom", "1:1 对讲"), 93, 12, 100, &ui_font_title, XZ_UI_INK);
+  lv_obj_set_height(X.title, 24);
+  lv_label_set_long_mode(X.title, LV_LABEL_LONG_DOT);
+  ui_theme_battery_create(&X.battery, X.root);
+  ui_theme_battery_set(&X.battery, battery_percent, battery_level);
+
+  X.ic_status = text("", 14, 38, 212, &ui_font_body, XZ_UI_MUTED);
+  lv_obj_set_height(X.ic_status, 20);
+  lv_label_set_long_mode(X.ic_status, LV_LABEL_LONG_DOT);
+
+  show_portrait(62);
+
+  lv_obj_t *box = panel(X.root, 12, 206, 216, 64, false);
+  for (int i = 0; i < IC_HISTORY_MAX; ++i) {
+    X.ic_rows[i] = ui_theme_text(box, "—", 6, 3 + i * 15, 204, &ui_font_caption, XZ_UI_MUTED);
+    lv_obj_set_height(X.ic_rows[i], 15);
+    lv_label_set_long_mode(X.ic_rows[i], LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_line_space(X.ic_rows[i], 0, 0);
+  }
+
+  control(XZ_T("Chat", "对话"), 0, 3, 276);
+  control(XZ_T("Intercom", "对讲"), 1, 3, 276);
+  control(XZ_T("Menu", "菜单"), 2, 3, 276);
+  ic_sync_labels();
+}
 static void render(void) {
   if (X.motion) lv_timer_pause(X.motion);
   X.welcome_drawn = false;
   lv_obj_clean(X.root);
   X.portrait = X.message = X.badge = X.title = X.volume_value = X.volume_bar = X.radio_meter = X.update_dots = NULL;
+  X.ic_status = NULL;
+  memset(X.ic_rows, 0, sizeof X.ic_rows);
   memset(X.choice, 0, sizeof X.choice); memset(X.caption, 0, sizeof X.caption);
   memset(X.icon, 0, sizeof X.icon);
+  if (X.page == CHAT && X.ic_mode) { render_intercom(); return; }
   if (X.page == CHAT && X.view.phase == XZ_SETUP) {
     text(XZ_T("Wi-Fi Setup", "配置网络"), 16, 14, 180, &ui_font_title, XZ_UI_INK);
   } else if (X.page == CHAT && X.view.phase == XZ_RADIO) {
@@ -572,7 +670,7 @@ static void render(void) {
     } else if (X.view.phase == XZ_BIND) {
       text(XZ_T("Wi-Fi Connected", "联网成功"), 16, 65, 208, &ui_font_title, XZ_UI_ACCENT);
       text(XZ_T("Visit xiaozhi.me", "请前往 xiaozhi.me"), 16, 101, 208, &ui_font_title, XZ_UI_ACCENT);
-      text(XZ_T("Sign in to", "登录并进入"), 16, 136, 96, &ui_font_title, XZ_UI_INK);
+      text(XZ_T("Sign in to", "登录并进入"), 16, 136, 100, &ui_font_title, XZ_UI_INK);
       text(XZ_T("Console", "控制台"), 116, 136, 108, &ui_font_title, XZ_UI_ACCENT);
       text(XZ_T("Enter pairing code", "添加设备时输入"), 16, 170, 208, &ui_font_title, XZ_UI_INK);
       center(text(X.view.code, 16, 207, 208, &lv_font_montserrat_28, XZ_UI_ACCENT));
@@ -634,8 +732,16 @@ static void render(void) {
   control(XZ_T("Menu", "菜单"), 2, 3, 276);
 }
 void ui_xiaozhi_open(const xz_view_t *v, const companion_portrait_t *art) {
-  if (X.root)
+  if (X.root) {
+    /* Re-published while the page is still open (e.g. after leaving in-place
+     * intercom mode): refresh the view and redraw instead of doing nothing. */
+    X.view = *v;
+    X.art = art;
+    X.page = CHAT;
+    X.ic_mode = false;
+    render();
     return;
+  }
   memset(&X, 0, sizeof X);
   X.previous = lv_screen_active();
   X.root = ui_theme_screen();
@@ -653,6 +759,13 @@ void ui_xiaozhi_open(const xz_view_t *v, const companion_portrait_t *art) {
 void ui_xiaozhi_update(const xz_view_t *v, const companion_portrait_t *art) {
   if (!X.root)
     return;
+  if (X.ic_mode) {
+    /* Intercom owns the home page: keep the latest XiaoZhi view for the
+     * return to chat, but never redraw over the intercom layout. */
+    X.view = *v;
+    X.art = art;
+    return;
+  }
   if (X.page == UPDATE_PAGE && X.waiting_for_update) {
     // The previous result can still be published while voice or the old check unwinds.
     bool new_result = (v->phase == XZ_UPDATE_RESULT || v->phase == XZ_ERROR) &&
@@ -782,6 +895,23 @@ static bool direct_intercom_phase(xz_phase_t p) {
 ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
   if (!X.root)
     return UI_XZ_NONE;
+  /* In-place intercom mode: Up/Down move the focus across the same three
+   * entries; a short OK activates 对话 (leave) / 对讲 (stay) / 菜单 (leave and
+   * open settings); holding OK is push-to-talk and is handled by the plays
+   * worker before it ever reaches this tap-based handler. Long-press UP also
+   * leaves back to chat. */
+  if (X.page == CHAT && X.ic_mode) {
+    if (key == UI_PLAY_UP_HOLD) return UI_XZ_INTERCOM_EXIT;
+    if (key == UI_PLAY_UP || key == UI_PLAY_DOWN) {
+      select_item((X.selection + (key == UI_PLAY_UP ? 2u : 1u)) % 3u);
+      return UI_XZ_NONE;
+    }
+    if (key == UI_PLAY_OK) {
+      if (X.selection == 0) return UI_XZ_INTERCOM_EXIT;
+      if (X.selection == 2) return UI_XZ_INTERCOM_MENU;
+    }
+    return UI_XZ_NONE;
+  }
   if (key == UI_PLAY_UP_HOLD) {
     if (XZ_INSTALLER_ENTRY_ENABLED && X.page == INSTALL_GUIDE && X.installer_state == XZ_INSTALLER_READY)
       return UI_XZ_ENTER_INSTALLER;
@@ -971,6 +1101,31 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
   render();
   return UI_XZ_NONE;
 }
+void ui_xiaozhi_intercom_enter(void) {
+  if (!X.root) return;
+  X.page = CHAT;
+  X.ic_mode = true;
+  X.selection = 1;          /* focus rests on the 对讲 entry */
+  render();
+}
+
+void ui_xiaozhi_intercom_leave(void) {
+  if (!X.root || !X.ic_mode) return;
+  X.ic_mode = false;
+  X.selection = 0;
+  render();
+}
+
+void ui_xiaozhi_intercom_sync(void) { ic_sync_labels(); }
+
+void ui_xiaozhi_open_menu(void) {
+  if (!X.root) return;
+  X.ic_mode = false;
+  X.page = MENU;
+  X.selection = 0;
+  render();
+}
+
 void ui_xiaozhi_close(void) {
   if (!X.root)
     return;

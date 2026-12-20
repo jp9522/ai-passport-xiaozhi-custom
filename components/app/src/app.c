@@ -1194,19 +1194,21 @@ static void on_dock_action(int id, void *user) {
     }
 }
 
-/* ---------------- Walkie-talkie (independent overlay, ESP-NOW) ---------- */
+/* ---------------- Walkie-talkie (home-page mode, ESP-NOW, no network) ----- */
 #if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
 static volatile bool s_intercom_active;
 static volatile bool s_ic_owns_audio;
-static volatile bool s_ic_pending_start; /* waiting for XiaoZhi to release Wi-Fi */
+static volatile bool s_ic_pending_start; /* waiting for XiaoZhi to release Wi-Fi/audio */
 static volatile bool s_ic_started_once;  /* network task has been started at least once */
-static volatile bool s_ic_cancel;        /* user pressed Back: abort pending start */
+static uint32_t s_ic_pending_since_ms;   /* start deadline while pending */
 static uint32_t s_ic_error_until;        /* ESP-NOW failure: auto-close deadline */
 static ic_history_t s_ic_history;
 static char    s_ic_peer_nick[IC_NICK_MAX];
 static intercom_net_config_t s_ic_cfg;   /* retained until delayed start */
 static char s_ic_nick[IC_NICK_MAX];      /* stable storage for cfg.nickname */
-static void ic_start_network(void);       /* idle-hook helper */
+static void ic_start_network(void);
+static void ic_start_failed(const char *msg);
+static void intercom_finalize(void);
 
 static void ic_refresh_ui(void) {
     if (!platform_lvgl_lock(100)) return;
@@ -1233,7 +1235,8 @@ static void ic_on_message(void *ctx, ic_direction_t dir, const char *text,
     item.ts_ms = (uint32_t)(esp_timer_get_time() / 1000);
     item.duration_ms = duration_ms;
     item.dir = dir;
-    ic_text_copy(item.text, sizeof item.text, text ? text : "（语音）");
+    if (text && text[0]) ic_text_copy(item.text, sizeof item.text, text);
+    else item.text[0] = '\0';
     ic_history_push(&s_ic_history, &item);
     ic_refresh_ui();
     (void)peer_online;
@@ -1261,74 +1264,16 @@ static void ic_on_state(void *ctx, ic_net_state_t st) {
     platform_lvgl_unlock();
 }
 
-static void intercom_button(int index, hal_btn_event_t e) {
-    ui_intercom_key_t k = ui_intercom_key(index, e == HAL_BTN_LONG,
-                                          e == HAL_BTN_RELEASE);
-    switch (k) {
-        case UI_IC_KEY_PTT_DOWN:
-            ESP_LOGI(TAG, "对讲 PTT 按下");
-            intercom_net_ptt(true);
-            break;
-        case UI_IC_KEY_PTT_UP:
-            ESP_LOGI(TAG, "对讲 PTT 松开");
-            intercom_net_ptt(false);
-            break;
-        case UI_IC_KEY_BACK:
-            if (s_ic_pending_start) {
-                s_ic_cancel = true;       /* abort before network comes up */
-            } else if (intercom_net_running()) {
-                intercom_net_stop();      /* task exit -> idle hook finalizes */
-            } else {
-                s_ic_error_until = 0;     /* error page: close next idle tick */
-            }
-            break;
-        default: break;
-    }
-}
-
-/* Called from the plays worker (open_intercom callback), LVGL lock NOT held. */
+/* Called from the plays worker (open_intercom callback), LVGL lock NOT held.
+ * Must not block: the plays worker itself reaps XiaoZhi, and intercom_tick()
+ * starts ESP-NOW on a later loop iteration. The home page switches in place
+ * immediately, so the click always produces visible feedback. */
 static void intercom_open(void *user) {
     (void)user;
     if (s_intercom_active) return;
 
-    /* Keep BLE parked for the whole intercom session. XiaoZhi's exit path
-     * calls resume_radio -> NimBLE/controller re-init, which takes the
-     * DMA-capable RAM the Wi-Fi driver needs; esp_wifi_init then fails with
-     * ESP_ERR_NO_MEM (257) and ESP-NOW never comes up. */
-    app_plays_radio_hold(true);
-    if (!platform_ble_voice_pause()) ESP_LOGW(TAG, "对讲前暂停 BLE 失败（蓝牙仍占用内存）");
-
-    /* Stop XiaoZhi first and wait for it to release audio + Wi-Fi before we
-     * claim the audio mutex. If XiaoZhi is mid-listen/speak it still owns the
-     * mutex; taking it with a 500 ms timeout alone made the first long-press
-     * silently do nothing. Bounded wait (2 s) so a stuck worker can't hang. */
-    xiaozhi_stop();
-    bool audio_taken = false;
-    for (int i = 0; i < 100; ++i) {
-        if (xiaozhi_stopped() && s_audio_owner &&
-            xSemaphoreTake(s_audio_owner, 0) == pdTRUE) { audio_taken = true; break; }
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    if (!audio_taken) {
-        ESP_LOGW(TAG, "对讲无法获取音频占用（小智未释放）");
-        app_plays_radio_hold(false);
-        (void)platform_ble_voice_resume();
-        (void)app_plays_reopen_xiaozhi();
-        return;
-    }
-    if (audio_service_configure(&s_au, IC_PCM_RATE, 16, 1) != 0) {
-        xSemaphoreGive(s_audio_owner);
-        ESP_LOGW(TAG, "对讲音频配置失败");
-        app_plays_radio_hold(false);
-        (void)platform_ble_voice_resume();
-        (void)app_plays_reopen_xiaozhi();
-        return;
-    }
-    s_ic_owns_audio = true;
-
     ic_history_init(&s_ic_history);
     s_ic_peer_nick[0] = '\0';
-
     uint8_t mac[6];
     uint32_t self_id = 0x5A5A0000u;
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
@@ -1337,7 +1282,6 @@ static void intercom_open(void *user) {
     }
     ic_text_copy(s_ic_nick, sizeof s_ic_nick,
                  s_profile.name[0] ? s_profile.name : "Passport");
-
     s_ic_cfg = (intercom_net_config_t){
         .audio = s_au.audio,
         .self_id = self_id,
@@ -1346,33 +1290,68 @@ static void intercom_open(void *user) {
         .on_state = ic_on_state,
         .ctx = NULL,
     };
+
     s_intercom_active = true;
     s_ic_error_until = 0;
     s_ic_pending_start = true;
     s_ic_started_once = false;
-    s_ic_cancel = false;
+    s_ic_pending_since_ms = (uint32_t)(esp_timer_get_time() / 1000);
+
+    /* Keep BLE parked while intercom owns the radio. XiaoZhi's exit path
+     * calls resume_radio -> NimBLE/controller re-init, which takes the
+     * DMA-capable RAM the Wi-Fi driver needs; esp_wifi_init then fails with
+     * ESP_ERR_NO_MEM (257) and ESP-NOW never comes up. */
+    app_plays_radio_hold(true);
+    if (!platform_ble_voice_pause()) ESP_LOGW(TAG, "对讲前暂停 BLE 失败（蓝牙仍占用内存）");
+
+    /* Ask XiaoZhi to stop; the plays worker reaps it and then intercom_tick()
+     * claims audio + Wi-Fi. Blocking here would deadlock that worker. */
+    xiaozhi_stop();
 
     if (platform_lvgl_lock(200)) {
-        ui_intercom_open();
+        ui_intercom_open();     /* home page switches in place: no screen jump */
         ui_intercom_set_state(UI_IC_SEARCHING, NULL);
         ui_intercom_flash("正在启动…");
         ic_refresh_ui();
         platform_lvgl_unlock();
     }
-    ESP_LOGI(TAG, "对讲页已开启，等待小智释放 Wi-Fi");
+    ESP_LOGI(TAG, "对讲模式已开启（首页原地），等待小智释放 Wi-Fi/音频");
 }
 
-/* Called from the app idle hook once XiaoZhi has fully released Wi-Fi. */
+/* Startup failure: show it on the status line, release audio, auto-close. */
+static void ic_start_failed(const char *msg) {
+    s_ic_pending_start = false;
+    ESP_LOGE(TAG, "对讲启动失败: %s", msg ? msg : "");
+    if (s_ic_owns_audio) {
+        xSemaphoreGive(s_audio_owner);
+        s_ic_owns_audio = false;
+    }
+    if (platform_lvgl_lock(100)) {
+        ui_intercom_set_state(UI_IC_ERROR, NULL);
+        ui_intercom_flash(msg ? msg : "启动失败");
+        platform_lvgl_unlock();
+    }
+    s_ic_error_until = (uint32_t)(esp_timer_get_time() / 1000) + 3000u;
+}
+
+/* Called from the plays worker once XiaoZhi has fully released audio + Wi-Fi. */
 static void ic_start_network(void) {
     s_ic_pending_start = false;
+    if (!s_audio_owner || xSemaphoreTake(s_audio_owner, pdMS_TO_TICKS(50)) != pdTRUE) {
+        ic_start_failed("音频占用失败");
+        return;
+    }
+    if (audio_service_configure(&s_au, IC_PCM_RATE, 16, 1) != 0) {
+        xSemaphoreGive(s_audio_owner);
+        ic_start_failed("启动失败，请重试");
+        return;
+    }
+    s_ic_owns_audio = true;
+    /* XiaoZhi's cleanup mutes the speaker before releasing audio; un-mute it
+     * or the peer's auto-played voice would be silent. */
+    (void)hal_audio_set_out_mute(s_au.audio, false);
     if (!intercom_net_start(&s_ic_cfg)) {
-        ESP_LOGE(TAG, "对讲 ESP-NOW 启动失败");
-        if (platform_lvgl_lock(100)) {
-            ui_intercom_set_state(UI_IC_ERROR, NULL);
-            ui_intercom_flash("启动失败，请重试");
-            platform_lvgl_unlock();
-        }
-        s_ic_error_until = (uint32_t)(esp_timer_get_time() / 1000) + 3000;
+        ic_start_failed("启动失败，请重试");
         return;
     }
     s_ic_started_once = true;
@@ -1381,36 +1360,62 @@ static void ic_start_network(void) {
         ui_intercom_set_state(UI_IC_SEARCHING, NULL);
         platform_lvgl_unlock();
     }
-    ESP_LOGI(TAG, "对讲 ESP-NOW 已启动");
+    ESP_LOGI(TAG, "对讲 ESP-NOW 已启动（首页原地对讲）");
 }
 
-/* Called from app main loop after the net task signals it has stopped. */
+/* Plays-worker tick: progress the delayed start / detect a stuck XiaoZhi. */
+static void intercom_tick(void *user) {
+    (void)user;
+    if (!s_intercom_active || !s_ic_pending_start) return;
+    if (xiaozhi_stopped()) {
+        ic_start_network();
+        return;
+    }
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if ((uint32_t)(now - s_ic_pending_since_ms) >= 4000u) {
+        ESP_LOGE(TAG, "等待小智释放 Wi-Fi/音频超时");
+        ic_start_failed("启动失败，请重试");
+    }
+}
+
+/* Leave intercom mode: stop ESP-NOW, give audio/BLE back, restore XiaoZhi. */
 static void intercom_finalize(void) {
     if (!s_intercom_active) return;
     s_intercom_active = false;
     s_ic_pending_start = false;
     s_ic_started_once = false;
-    s_ic_cancel = false;
     /* net_stop blocks until the task exits; the task releases ESP-NOW and
      * Wi-Fi before returning, so XiaoZhi can reclaim them below. */
     intercom_net_stop();
     if (s_ic_owns_audio) {
-        (void)hal_audio_set_out_mute(s_au.audio, false);
         xSemaphoreGive(s_audio_owner);
         s_ic_owns_audio = false;
     }
     if (platform_lvgl_lock(200)) {
-        ui_intercom_close();
+        ui_intercom_close();     /* home page returns to the normal chat layout */
         platform_lvgl_unlock();
     }
     /* Release the BLE hold before reopening XiaoZhi. If no XiaoZhi session
      * restarts to resume BLE on its own, resume it here. */
     app_plays_radio_hold(false);
-    /* Restore the XiaoZhi page after the intercom overlay. */
+    /* Refresh the already-open XiaoZhi home page and let its worker restart. */
     if (!app_plays_reopen_xiaozhi()) {
         if (!platform_ble_voice_resume()) ESP_LOGW(TAG, "对讲退出后恢复 BLE 失败");
     }
     ESP_LOGI(TAG, "对讲已关闭");
+}
+
+static bool intercom_active_cb(void *user) {
+    (void)user;
+    return s_intercom_active;
+}
+static void intercom_ptt_cb(void *user, bool down) {
+    (void)user;
+    intercom_net_ptt(down);
+}
+static void intercom_close_cb(void *user) {
+    (void)user;
+    intercom_finalize();
 }
 
 #endif // PERIPH_BUTTON && PERIPH_AUDIO
@@ -1430,12 +1435,9 @@ static void on_btn_raw(int index, hal_btn_event_t e, void *user) {
     bool cancelled_sleep = atomic_exchange(&s_sleep_preparing, false);
     taskEXIT_CRITICAL(&s_power_guard);
     if (cancelled_sleep) app_plays_cancel_sleep();
-#if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
-    if (s_intercom_active) {
-        if (index >= 0 && index < 3) intercom_button(index, e);
-        return;   // 对讲页独占按键:PTT 需要 PRESS/RELEASE/LONG 原始事件
-    }
-#endif
+    /* Intercom mode lives on the home page, so its keys (focus across
+     * 对话/对讲/菜单, hold-OK talk, long-UP exit) flow through the normal
+     * plays key path below instead of being swallowed here. */
     if (s_button_guide_active) {
         if (e == HAL_BTN_PRESS && index >= 0 && index < 3) s_button_guide_exit = true;
         return;   // 扫码页吞掉本次功能键；右侧任意按键均可进入主页
@@ -2099,24 +2101,12 @@ static void idle_check_cb(void *arg) {
     profile_ui_flush_pending();
 #endif
 #if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
-    /* Intercom owns the screen: keep the device awake and finalize when the
-     * net task has exited after the user pressed Back. */
+    /* Intercom mode (in place on the home page) keeps the device awake and
+     * finalizes after an error timeout or if the network task dies. Startup is
+     * progressed by intercom_tick() on the plays worker. */
     if (s_intercom_active) {
         note_activity();
         uint32_t now_ic = (uint32_t)(esp_timer_get_time() / 1000);
-        /* User pressed Back while waiting for Wi-Fi: abort the pending start. */
-        if (s_ic_pending_start && s_ic_cancel) {
-            s_ic_pending_start = false;
-            intercom_finalize();
-            return;
-        }
-        /* Delayed start: wait until XiaoZhi has released Wi-Fi before ESP-NOW
-         * claims it. Bounded so a stuck worker can't leave us hanging. */
-        if (s_ic_pending_start && xiaozhi_stopped()) {
-            ic_start_network();
-        }
-        /* Finalize when: (a) a started network has since exited (user pressed
-         * Back), or (b) the error page deadline elapsed. Never while pending. */
         if (!s_ic_pending_start && !intercom_net_running() &&
             ((s_ic_started_once && s_ic_error_until == 0) ||
              (s_ic_error_until != 0 && (int32_t)(now_ic - s_ic_error_until) >= 0))) {
@@ -3256,6 +3246,10 @@ void app_run(void) {
     plays_config.set_sleep_minutes = plays_set_sleep_minutes;
 #if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
     plays_config.open_intercom = intercom_open;
+    plays_config.intercom_active = intercom_active_cb;
+    plays_config.intercom_ptt = intercom_ptt_cb;
+    plays_config.intercom_tick = intercom_tick;
+    plays_config.close_intercom = intercom_close_cb;
 #endif
 #if PERIPH_BLE
     plays_config.identity = s_id;

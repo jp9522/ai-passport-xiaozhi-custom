@@ -1,4 +1,5 @@
 #include "presentation/ui_xiaozhi.h"
+#include "presentation/ui_intercom.h"
 #include "presentation/ui_profile.h"
 #include "presentation/ui_theme.h"
 #include "presentation/ui_xiaozhi_theme.h"
@@ -201,7 +202,9 @@ static void check_device_settings(void) {
  settle();assert(has_text(lv_screen_active(),"不自动休眠"));
  assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_SLEEP&&value==0);
  ui_xiaozhi_set_device_settings(10,0);ui_xiaozhi_setting_result(true);
- ui_xiaozhi_key(UI_PLAY_DOWN,&value);
+ ui_xiaozhi_key(UI_PLAY_DOWN,&value); // 局域网对讲
+ ui_xiaozhi_key(UI_PLAY_DOWN,&value); // 形象
+ ui_xiaozhi_key(UI_PLAY_DOWN,&value); // 小程序/App 装玩法 or 检查更新
 #if XZ_INSTALLER_ENTRY_ENABLED
  assert(ui_xiaozhi_key(UI_PLAY_OK,&value)==UI_XZ_CHECK_INSTALLER);
  assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_NONE);
@@ -271,7 +274,7 @@ static void check_device_settings(void) {
  ui_xiaozhi_update(&v,&face_art);
  ui_xiaozhi_key(UI_PLAY_DOWN,&value);settle();assert(has_text(lv_screen_active(),"返回"));
 #if !XZ_INSTALLER_ENTRY_ENABLED
- const char *cycle[]={"返回","重新配网","调整音量","打断方式","智能体设置","屏幕亮度","休眠时间","检查更新"};
+ const char *cycle[]={"返回","重新配网","调整音量","打断方式","智能体设置","屏幕亮度","休眠时间","局域网对讲","形象","检查更新"};
  ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);
  for (unsigned i=0;i<sizeof cycle/sizeof cycle[0];++i) {
      settle();bounds(lv_screen_active());
@@ -281,7 +284,7 @@ static void check_device_settings(void) {
      assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&value)==UI_XZ_NONE);
      assert(ui_xiaozhi_key(UI_PLAY_DOWN,&value)==UI_XZ_NONE);
  }
- settle();assert(has_text(lv_screen_active(),"4-8/8   上下选择"));
+ settle();assert(has_text(lv_screen_active(),"6-10/10   上下选择"));
 #endif
  ui_xiaozhi_key(UI_PLAY_OK,&value);settle();assert(has_text(lv_screen_active(),"对话"));
  ui_xiaozhi_close();
@@ -301,6 +304,48 @@ static void check_theme_failure_hints(void) {
         for(unsigned tick=0;tick<3;tick++){v.revision++;ui_xiaozhi_update(&v,&face_art);settle();assert(has_text(lv_screen_active(),hints[i]));}
         ui_xiaozhi_close();
     }
+}
+static void check_intercom_home_mode(void) {
+    unsigned avatar=0;
+    xz_view_t v={.phase=XZ_STANDBY,.revision=1};
+    strcpy(v.detail,"按对话开始聊天");
+    ui_xiaozhi_open(&v,&face_art);settle();
+    lv_obj_t *home=lv_screen_active();
+    ui_intercom_open();settle();
+    /* In place: the same screen root becomes the intercom layout. */
+    assert(lv_screen_active()==home);
+    assert(has_text(home,"1:1 对讲")&&has_text(home,"对话")&&has_text(home,"对讲")&&has_text(home,"菜单"));
+    assert(has_text(home,"寻找对端…"));
+    ui_intercom_set_state(UI_IC_CONNECTED,"小美");settle();
+    assert(has_text(home,"对端 小美 · 按住OK说话"));
+    ic_history_item_t h[2];memset(h,0,sizeof h);
+    h[0].dir=IC_DIR_IN;h[0].duration_ms=3200;h[0].ts_ms=65u*1000u;ic_text_copy(h[0].text,sizeof h[0].text,"你好");
+    h[1].dir=IC_DIR_OUT;h[1].duration_ms=2400;h[1].ts_ms=5u*1000u;
+    ui_intercom_show_history(h,2);settle();
+    assert(has_text(home,"对方 01:05 · 你好"));
+    assert(has_text(home,"我 00:05 · 语音 2秒"));
+    ui_intercom_set_state(UI_IC_TALKING,NULL);settle();assert(has_text(home,"正在讲话 · 松开OK发送"));
+    ui_intercom_set_state(UI_IC_LISTENING,NULL);settle();assert(has_text(home,"正在播放对方语音…"));
+    /* Background XiaoZhi updates must not redraw over the intercom layout. */
+    v.phase=XZ_SPEAK;v.revision++;strcpy(v.detail,"正在回答你");
+    ui_xiaozhi_update(&v,&face_art);settle();
+    assert(lv_screen_active()==home&&has_text(home,"1:1 对讲")&&has_text(home,"对方 01:05 · 你好"));
+    v.phase=XZ_STANDBY;v.revision++;strcpy(v.detail,"按对话开始聊天");
+    ui_xiaozhi_update(&v,&face_art);settle();
+    assert(lv_screen_active()==home&&has_text(home,"1:1 对讲"));
+    /* Focus rests on 对讲: OK stays; DOWN -> 菜单; UP wraps to 对话; long UP exits. */
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_NONE);
+    assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_NONE);
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_INTERCOM_MENU);
+    assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_NONE);
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_INTERCOM_EXIT);
+    assert(ui_xiaozhi_key(UI_PLAY_UP,&avatar)==UI_XZ_NONE);
+    assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_INTERCOM_MENU);
+    assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&avatar)==UI_XZ_INTERCOM_EXIT);
+    ui_intercom_close();settle();
+    assert(lv_screen_active()==home);
+    assert(!has_text(home,"1:1 对讲")&&has_text(home,"小智")&&has_text(home,"对话"));
+    ui_xiaozhi_close();settle();
 }
 int main(void){
     lv_init();lv_display_t *d=lv_display_create(240,320);lv_display_set_color_format(d,LV_COLOR_FORMAT_RGB565);
@@ -343,7 +388,7 @@ int main(void){
     assert(!has_text(lv_screen_active(),"长按右下键可用手机装玩法"));
     assert(ui_xiaozhi_key(UI_PLAY_BACK,&avatar)==UI_XZ_NONE);
     ui_xiaozhi_set_installer_status(XZ_INSTALLER_READY);
-    assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&avatar)==UI_XZ_NONE);
+    assert(ui_xiaozhi_key(UI_PLAY_UP_HOLD,&avatar)==UI_XZ_INTERCOM);
     settle();assert(has_text(lv_screen_active(),"配置网络")&&!has_text(lv_screen_active(),"手机安装玩法"));
 #endif
     assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_BEGIN_SETUP && !label(lv_screen_active(),"菜单"));
@@ -478,7 +523,9 @@ int main(void){
     for(unsigned cycle=0;cycle<101;cycle++){
         native_official_install(cycle%2);
         ui_xiaozhi_open(&v,&face_art);settle();assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_TALK);
-        ui_xiaozhi_key(UI_PLAY_DOWN,&avatar);ui_xiaozhi_key(UI_PLAY_OK,&avatar);settle();
+        ui_xiaozhi_key(UI_PLAY_BACK,&avatar); // settings menu
+        for(unsigned i=0;i<7;i++)ui_xiaozhi_key(UI_PLAY_DOWN,&avatar); // 形象
+        assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_NONE);settle(); // avatar picker
         assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_AVATAR&&avatar==1);
         v.avatar=avatar;v.revision++;ui_xiaozhi_update(&v,&face_art);settle();
         assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_AVATAR&&avatar==2);
@@ -493,9 +540,9 @@ int main(void){
         assert(ui_xiaozhi_key(UI_PLAY_UP,&avatar)==UI_XZ_AVATAR&&avatar==1);
         v.avatar=avatar;ui_xiaozhi_update(&v,&face_art);settle();
         assert(ui_xiaozhi_key(UI_PLAY_DOWN,&avatar)==UI_XZ_AVATAR&&avatar==2);
-        v.avatar=avatar;ui_xiaozhi_update(&v,NULL);settle();ui_xiaozhi_key(UI_PLAY_OK,&avatar);
-        ui_xiaozhi_key(UI_PLAY_DOWN,&avatar);ui_xiaozhi_key(UI_PLAY_OK,&avatar);settle();
-        ui_xiaozhi_key(UI_PLAY_UP,&avatar);assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_NONE);
+        v.avatar=avatar;ui_xiaozhi_update(&v,NULL);settle();assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_NONE);
+        assert(has_text(lv_screen_active(),"形象")); // back on the settings menu at 形象
+        ui_xiaozhi_key(UI_PLAY_UP,&avatar);assert(ui_xiaozhi_key(UI_PLAY_OK,&avatar)==UI_XZ_INTERCOM);
         ui_xiaozhi_close();settle();assert(lv_screen_active()==home);
         if(cycle==0)lv_mem_monitor(&first);v.avatar=0;
     }
@@ -670,6 +717,7 @@ int main(void){
         if(cycle==0)lv_mem_monitor(&first);
     }
     lv_mem_monitor(&last);assert(first.used_cnt==last.used_cnt&&first.free_size==last.free_size);
+    check_intercom_home_mode();
     printf("500 settings/failure/return cycles: no LVGL allocation leak; peak=%zu/%zu bytes\n",last.max_used,last.total_size);
     printf("FoloToy face animation, all six expressions, blink and talk timing, cancellation PASS.\n");
     printf("XiaoZhi UI: all states in bounds, clear return, avatar switch, 100 no-leak cycles. peak=%zu/%zu\n",last.max_used,last.total_size);

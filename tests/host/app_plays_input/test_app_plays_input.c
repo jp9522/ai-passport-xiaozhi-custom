@@ -56,6 +56,7 @@ void xiaozhi_snapshot(xz_view_t *view) { memset(view,0,sizeof *view); view->rest
 const companion_portrait_t *companion_avatar(unsigned n) { (void)n; return NULL; }
 void ui_xiaozhi_set_device_settings(unsigned brightness, unsigned sleep_minutes) { (void)brightness; (void)sleep_minutes; }
 void ui_xiaozhi_open(const xz_view_t *v,const companion_portrait_t *p) { (void)v; (void)p; }
+void ui_xiaozhi_open_menu(void) {}
 void ui_xiaozhi_close(void) { xz_closes++; }
 void ui_xiaozhi_update(const xz_view_t *v,const companion_portrait_t *p) { (void)v; (void)p; }
 ui_xz_action_t ui_xiaozhi_key(ui_play_key_t k,unsigned *n) { assert((unsigned)k<=UI_PLAY_UP_HOLD);xz_key_count[k]++;*n=setting_value;return k == UI_PLAY_BACK ? UI_XZ_EXIT : k == UI_PLAY_OK || k == UI_PLAY_UP_HOLD ? next_xz_action : UI_XZ_NONE; }

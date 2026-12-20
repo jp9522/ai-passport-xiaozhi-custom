@@ -1,14 +1,14 @@
 # Walkie-Talkie Play — ESP-NOW peer-to-peer
 
-An independent walkie-talkie page added to the `arraylee/ai-passport-xiaozhi-custom` fork (`jp9522/ai-passport-xiaozhi-custom`). Branch: `feature/lan-intercom`.
+An in-place home-page walkie-talkie mode (no screen switch) added to the `arraylee/ai-passport-xiaozhi-custom` fork (`jp9522/ai-passport-xiaozhi-custom`). Branch: `feature/lan-intercom`.
 
 ## What it is
 
-Two AI Passport devices talk to each other in **half-duplex** mode over **ESP-NOW** (Espressif's 2.4 GHz private protocol) — **no router, no provisioning, no cloud, no PC, no server**. Like a real walkie-talkie: open the intercom page and the devices discover each other automatically. Only one side speaks at a time. Hold OK to talk, release to send and start receiving.
+Two AI Passport devices talk to each other in **half-duplex** mode over **ESP-NOW** (Espressif's 2.4 GHz private protocol) — **no router, no provisioning, no cloud, no PC, no server**. Like a real walkie-talkie: enter intercom mode from the home page and the devices discover each other automatically. Only one side speaks at a time. Hold OK to talk, release to send and start receiving.
 
-- **Entry (XiaoZhi chat page)**: the middle bottom button "Intercom" (previously "Style") — select it with Up/Down and press OK to open the 1:1 intercom directly. The avatar picker moved to the XiaoZhi settings menu -> "Style".
+- **Three home-page entries**: Chat / Intercom / Menu (Up/Down moves focus, OK activates). Selecting "Intercom" and pressing OK enters 1:1 intercom in place — no screen switch; the same home page becomes the intercom layout (title, status line, portrait and a 4-row text transcript). The avatar picker lives in the settings menu -> "Style".
 - **Entry (networked)**: XiaoZhi settings menu -> "Walkie-Talkie". Also long-press UP on the welcome/setup/error pages (network-free entry, see below).
-- **Exit**: long-press UP on the intercom page to return to the XiaoZhi conversation.
+- **Exit**: long-press UP in intercom mode, or short-press OK on Chat (leave to chat) / Menu (leave and open settings).
 - **Fully off-network**: voice PCM and synchronized text travel directly between the two devices, through no network equipment and never to the Internet.
 
 > Note: since v2 the transport changed from LAN UDP broadcast to ESP-NOW. The old "network error" root cause was that entering the intercom page triggered XiaoZhi's exit flow, which deinitialized Wi-Fi; the new version lets the intercom own Wi-Fi exclusively after XiaoZhi fully releases it (STA mode, no AP association), removing that conflict entirely.
@@ -17,19 +17,21 @@ Two AI Passport devices talk to each other in **half-duplex** mode over **ESP-NO
 
 | Key | Action |
 | --- | --- |
-| OK hold | Request the talk token, then capture and stream the microphone (shows "Talking") |
-| OK release | End the turn, send the release token, switch to "Listening" |
-| UP long | Leave the intercom and return to XiaoZhi |
+| OK hold ≥ 250 ms | Request the talk token, then capture and stream the microphone (status line shows "正在讲话 · 松开OK发送") |
+| OK release (while talking) | End the turn, send the release token, status line switches to "正在播放对方语音…" |
+| OK short tap | Activate the focused entry: Chat (leave) / Intercom (stay) / Menu (leave and open settings) |
+| UP / DOWN | Move focus across Chat / Intercom / Menu |
+| UP long | Leave intercom and return to the XiaoZhi conversation |
 
-OK is PTT-only: long-pressing OK no longer leaves the page, so holding it while talking cannot trigger an accidental exit. Quick phrases have been removed; the page shows a persistent "Hold OK to talk  ·  Long-press UP to exit" hint at the bottom.
+In intercom mode the plays worker maps holding OK for ≥ 250 ms to PTT; holding OK never exits. Quick phrases have been removed; the status hint sits above the portrait (e.g. "在线待机 · 按住OK说话", "寻找对端…").
 
-While the peer speaks, its audio plays on the local speaker and its text appears in the history. The two devices discover each other via broadcast HELLO when the intercom page opens and pair 1:1 by MAC; a peer silent for more than 6 seconds is considered offline and the page returns to searching. Pairing is automatic — no configuration and no shared router required.
+While the peer speaks, its audio plays on the local speaker and its text appears in the history. The two devices discover each other via broadcast HELLO when intercom mode opens and pair 1:1 by MAC; a peer silent for more than 6 seconds is considered offline and the page returns to searching. Pairing is automatic — no configuration and no shared router required.
 
 ## Recent 4 voice items
 
-The page keeps a 4-entry ring buffer (`ic_history_t`). Each record holds direction (me/peer), peer ID, timestamp, duration and synchronized text. Capacity matches the four on-screen rows, so the whole list fits on one screen with no scrolling.
+Intercom mode keeps a 4-entry ring buffer (`ic_history_t`). Each record holds direction (me/peer), peer ID, timestamp, duration and synchronized text. Capacity matches the four on-screen rows, so the whole list fits on one screen with no scrolling.
 
-**Trade-off**: the device has no PSRAM, so buffered 16 kHz PCM cannot stay in RAM. "Recent voice" therefore keeps **text plus metadata** for browsing, not raw audio clips. This fork has no speech recognition (ASR), so entries from pure voice turns have **empty text** and show only direction and duration (`Me › (3s)`); only text messages received from the network carry real text. Adding speech-to-text would require an ASR engine (cloud or lightweight local model); audio playback would require ADPCM clips in the `audio` partition (512 KB). Neither is implemented here.
+**Trade-off**: the device has no PSRAM, so buffered 16 kHz PCM cannot stay in RAM. "Recent voice" therefore keeps **text plus metadata** for browsing, not raw audio clips. This fork has no speech recognition (ASR), so entries from pure voice turns have **empty text** and show only direction, time and duration (`我 03:12 · 语音 3秒`); only text messages received from the network carry real text (`对方 03:12 · 你好`). Adding speech-to-text would require an ASR engine (cloud or lightweight local model); audio playback would require ADPCM clips in the `audio` partition (512 KB). Neither is implemented here.
 
 History lives in RAM only: it is cleared on each entry into the intercom and is not preserved across reboots.
 
@@ -43,10 +45,10 @@ History lives in RAM only: it is cleared on each entry into the intercom and is 
   Pure logic: discovery (broadcast HELLO), 1:1 pairing, heartbeat timeout, grant timeout, frame dispatch. Addresses are opaque 6-byte MACs; transport is injected via callbacks.
 - **Net adapter** `components/app/src/intercom_net.c`
   ESP32 platform layer: **ESP-NOW** transport (broadcast-MAC discovery, unicast-MAC data), exclusive Wi-Fi lifecycle (STA mode, no AP association), a FreeRTOS task, mic capture and speaker playback, and an RX ring so the callback never blocks.
-- **Page** `components/ui/presentation/src/ui_intercom.c`
-  An LVGL page reusing the shared theme fonts and colors.
+- **Display state** `components/ui/presentation/src/ui_intercom.c`
+  Pure intercom display state (link state, peer nickname, 4 history rows, transient flash); it creates no page. Widgets are drawn on the same home-page `X.root` by `render_intercom()` in `ui_xiaozhi.c`.
 - **Assembly** `components/app/src/app.c`
-  Intercom overlay: on entry it stops XiaoZhi, waits for `xiaozhi_stopped()` (Wi-Fi released), then takes exclusive audio and starts ESP-NOW; on exit it releases network/Wi-Fi and restarts XiaoZhi. Keys are intercepted at the top of `on_btn_raw` because PTT needs raw PRESS/RELEASE/LONG events.
+  **Non-blocking start**: `intercom_open()` immediately switches the home page to the intercom layout and stops XiaoZhi; the plays worker calls `intercom_tick()` every iteration and, once `xiaozhi_stopped()` (audio/Wi-Fi released), takes exclusive audio and starts ESP-NOW (4 s timeout shows an error and auto-closes after 3 s). Keys follow the normal `app_plays_button` path: `app_plays.c` maps holding OK ≥ 250 ms to PTT while a short tap still activates the focused entry (Chat/Intercom/Menu); long-press UP exits. On exit it releases network/audio/Wi-Fi and restarts XiaoZhi.
 
 ### Half-duplex token
 
@@ -80,22 +82,22 @@ Why auto-connect must be blocked: `esp_wifi_init()` restores whatever STA profil
 
 ### Audio ownership
 
-On entry the intercom takes the `s_audio_owner` mutex (mutually exclusive with XiaoZhi voice) and configures 16 kHz/16-bit/mono. On exit it restores output mute state, releases the mutex, and `app_plays_reopen_xiaozhi()` re-publishes the XiaoZhi page and restarts its worker. Deep sleep is suppressed while the intercom owns the screen.
+On entry the intercom takes the `s_audio_owner` mutex (mutually exclusive with XiaoZhi voice), configures 16 kHz/16-bit/mono, and un-mutes the speaker (XiaoZhi's cleanup mutes it, which would silence peer auto-play). On exit it releases the mutex, and `app_plays_reopen_xiaozhi()` refreshes the already-open home page and restarts the XiaoZhi worker. Deep sleep is suppressed while intercom mode is active.
 
 ## Verification status
 
 ```text
-Build:        PASS — merged image build/trae_card-full.bin (8 MB, flash from 0x0)
-Host tests:   PASS — intercom_proto / intercom_session tests (4-entry ring bounds, 6-byte MAC)
-Font check:   PASS — all new Chinese characters are in the GB2312 font
-Device tests: pending — flash both devices, then accept ESP-NOW discovery / PTT / audio
+Build:        PASS — build/trae_card.bin (2,953,072 bytes, 6% app-partition headroom; write 0x10000 only to keep NVS)
+Host tests:   PASS — CTest UI 28/28, app_plays_input 1/1; new in-place intercom regression (layout/state/4 rows/3-entry keys/exit restore)
+Font check:   PASS — new glyphs (讲/占/寻/找) covered by the GB2312 fallback font (lv_font_cn_16)
+Device tests: pending — no USB serial device detected at build time; both units not yet flashed
 ```
 
 Host tests cover both positive and negative paths: rejection of corrupt CRC/length/version/magic, replay and sequence wrap, token conflict/cancel/timeout/peer-loss, pairing that accepts only discovery frames, ring-buffer wrap and out-of-range guards, and UTF-8 truncation that never splits a multi-byte character. (A real UTF-8 truncation bug was found and fixed by these tests.)
 
 ### Unverified / risks
 
-- **No two-device acceptance**: ESP-NOW discovery latency, audio quality, echo, speaker volume and key feel all need two physical devices.
+- **No two-device acceptance**: ESP-NOW discovery latency, audio quality, echo, speaker volume and key feel all need two physical devices (no device was connected during this build).
 - **Channel**: the intercom pins 2.4 GHz channel 1, so both devices align automatically; if channel 1 is congested, this can be made configurable later.
 - **No authentication**: any device in ESP-NOW range can send frames. Fine for home/lab, not for untrusted environments.
 - **Range**: roughly tens of meters line-of-sight; walls attenuate significantly.

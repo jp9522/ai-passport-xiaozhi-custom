@@ -32,10 +32,20 @@ typedef struct {
     void *user;
     // The Wi-Fi form calls this on a scan or submission before starting I/O.
     bool (*portal_activity)(void);
-    // User selected "LAN walkie-talkie" from the XiaoZhi settings menu.
-    // Called from the plays worker (outside the LVGL lock); the app layer
-    // stops XiaoZhi, takes over the screen and starts the intercom page.
+    // User selected "Intercom" from the home page or the XiaoZhi settings
+    // menu. Called from the plays worker (outside the LVGL lock); the app layer
+    // switches the home page in place to intercom mode and starts ESP-NOW.
     void (*open_intercom)(void *user);
+    // True while the home page is in 1:1 intercom mode (owned by the app layer).
+    bool (*intercom_active)(void *user);
+    // Push-to-talk while intercom mode is active; called from the plays worker.
+    void (*intercom_ptt)(void *user, bool down);
+    // Progress intercom startup (XiaoZhi released Wi-Fi/audio) and timeouts.
+    // Called on every plays-worker iteration.
+    void (*intercom_tick)(void *user);
+    // Leave intercom mode and restore XiaoZhi chat (stops ESP-NOW, releases
+    // audio, resumes BLE and restarts the voice worker).
+    void (*close_intercom)(void *user);
 } app_plays_config_t;
 
 bool app_plays_init(const app_plays_config_t *config);

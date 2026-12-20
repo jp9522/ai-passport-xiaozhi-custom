@@ -41,6 +41,8 @@ static unsigned connect_open_generation;
 // temporarily disables transport without turning the use-selection page on.
 static bool clicker_enabled, clicker_sleep_paused;
 static bool xz_confirm_armed;
+static bool ic_ok_down, ic_ptt_down;      /* intercom-mode OK hold gesture */
+static uint64_t ic_ok_since_ms;
 static xz_installer_status_t installer_status = XZ_INSTALLER_CHECKING;
 static bool xz_update_next;
 static bool xz_restart, xz_setup, xz_leaving, xz_exit_fault_shown;
@@ -64,6 +66,13 @@ static uint32_t mic_generation;
 static int16_t mic_frame[320];
 
 static uint64_t now_ms(void) { return (uint64_t)esp_timer_get_time() / 1000; }
+static bool intercom_active_now(void) {
+    return C.intercom_active && C.intercom_active(C.user);
+}
+static void reset_ic_gesture(void) {
+    if (ic_ptt_down && C.intercom_ptt) C.intercom_ptt(C.user, false);
+    ic_ok_down = ic_ptt_down = false;
+}
 void app_plays_config_connected(void) { atomic_fetch_add(&config_connections, 1); }
 static bool post(event_kind_t kind, int value, int argument) {
     play_event_t event = {.kind = kind, .value = value, .argument = argument, .at_ms = now_ms(),
@@ -279,20 +288,47 @@ static void button(const play_event_t *event) {
     }
     if (mode == UI_PLAY_XIAOZHI) {
         if (xz_leaving) return;
-        ui_play_key_t key;
-        if (index < 2 && kind == HAL_BTN_PRESS) {
-            key = index == 0 ? UI_PLAY_UP : UI_PLAY_DOWN;
-        } else if (index == 0 && kind == HAL_BTN_LONG) {
-            // Long-press UP is a direct walkie-talkie entry on network-blocked
-            // pages (welcome/setup/error); ignored everywhere else.
-            key = UI_PLAY_UP_HOLD;
-        } else if (index == 2 && kind == HAL_BTN_PRESS) {
-            xz_confirm_armed = true;
-            return;
-        } else if (index == 2 && xz_confirm_armed && (kind == HAL_BTN_LONG || kind == HAL_BTN_RELEASE)) {
-            key = kind == HAL_BTN_LONG ? UI_PLAY_BACK : UI_PLAY_OK;
-            xz_confirm_armed = false;
-        } else return;
+        const bool ic_mode = intercom_active_now();
+        ui_play_key_t key = UI_PLAY_OK;
+        bool key_ready = false;
+        if (ic_mode && index == 2) {
+            /* OK is push-to-talk while intercom is active: holding (~250 ms,
+             * polled in the worker loop) starts talking; a short tap is a
+             * normal click on the focused entry (对话/对讲/菜单). */
+            if (kind == HAL_BTN_PRESS) {
+                ic_ok_down = true;
+                ic_ptt_down = false;
+                ic_ok_since_ms = event->at_ms;
+                return;
+            }
+            if (kind == HAL_BTN_RELEASE) {
+                if (!ic_ok_down) return;
+                ic_ok_down = false;
+                if (ic_ptt_down) {
+                    ic_ptt_down = false;
+                    if (C.intercom_ptt) C.intercom_ptt(C.user, false);
+                    return;
+                }
+                key_ready = true;       /* short tap -> activate focused entry */
+            } else {
+                return;                 /* LONG: hold timer already owns talking */
+            }
+        }
+        if (!key_ready) {
+            if (index < 2 && kind == HAL_BTN_PRESS) {
+                key = index == 0 ? UI_PLAY_UP : UI_PLAY_DOWN;
+            } else if (index == 0 && kind == HAL_BTN_LONG) {
+                // Long-press UP leaves intercom while active, and directly
+                // enters it on network-blocked pages (welcome/setup/error).
+                key = UI_PLAY_UP_HOLD;
+            } else if (index == 2 && kind == HAL_BTN_PRESS) {
+                xz_confirm_armed = true;
+                return;
+            } else if (index == 2 && xz_confirm_armed && (kind == HAL_BTN_LONG || kind == HAL_BTN_RELEASE)) {
+                key = kind == HAL_BTN_LONG ? UI_PLAY_BACK : UI_PLAY_OK;
+                xz_confirm_armed = false;
+            } else return;
+        }
         if (!platform_lvgl_lock(300)) return;
         unsigned avatar = 0;
         ui_device_preferences();
@@ -322,7 +358,22 @@ static void button(const play_event_t *event) {
             xz_setup = false;
         }
         else if (action == UI_XZ_INTERCOM) {
-            if (C.open_intercom) C.open_intercom(C.user);
+            if (!intercom_active_now() && C.open_intercom) {
+                ic_ok_down = ic_ptt_down = false;
+                C.open_intercom(C.user);
+            }
+        }
+        else if (action == UI_XZ_INTERCOM_EXIT) {
+            if (C.close_intercom) C.close_intercom(C.user);
+        }
+        else if (action == UI_XZ_INTERCOM_MENU) {
+            /* Leave intercom first (it owns Wi-Fi/audio), then show settings. */
+            if (C.close_intercom) C.close_intercom(C.user);
+            if (platform_lvgl_lock(300)) {
+                ui_xiaozhi_open_menu();
+                platform_lvgl_unlock();
+            }
+            xz_update_next = false;
         }
         else if (action == UI_XZ_TALK) xiaozhi_talk();
         else if (action == UI_XZ_RADIO_PREV || action == UI_XZ_RADIO_NEXT) xiaozhi_radio_step(action == UI_XZ_RADIO_PREV ? -1 : 1);
@@ -396,6 +447,7 @@ static void ui_device_preferences(void) {
 static void refresh(uint64_t now) {
     int mode = atomic_load(&active);
     if (mode == PLAY_CLOSED || mode == PLAY_MENU || mode == UI_PLAY_DODGE) return;
+    if (mode == UI_PLAY_XIAOZHI && intercom_active_now()) return;
     if (!platform_lvgl_lock(100)) return;
     mode = atomic_load(&active); // A child may have exited while this worker waited.
     if (mode == UI_PLAY_ANSWER) {
@@ -456,6 +508,7 @@ static void worker(void *arg) {
     uint32_t pending_launch_generation = 0;
     for (;;) {
         xiaozhi_service();
+        if (C.intercom_tick) C.intercom_tick(C.user);
         if (voice_check_return_home && atomic_load(&active) == PLAY_CLOSED) {
             voice_check_deadline = 0; voice_check_return_home = false;
             atomic_store(&voice_check_pending, false);
@@ -501,7 +554,7 @@ static void worker(void *arg) {
             xiaozhi_stop(); xz_restart = false;
         } else if (play_sleep_blocked(&sleep_gate)) {
             pause_voice_for_sleep();
-        } else if (xz_restart && xiaozhi_stopped()) {
+        } else if (xz_restart && xiaozhi_stopped() && !intercom_active_now()) {
             xz_restart = false; resume_setup_after_sleep = false;
             if (xz_update_next) { xz_update_next = false; (void)xiaozhi_start_update(); }
             else (void)xiaozhi_start(xz_setup);
@@ -549,6 +602,16 @@ static void worker(void *arg) {
         drain_scores();
         sync_microphone_owner();
         uint64_t now = now_ms();
+        /* Intercom hold-to-talk: after ~250 ms of a held OK, grant the token
+         * request. The release itself is handled in button(). */
+        if (intercom_active_now()) {
+            if (ic_ok_down && !ic_ptt_down && now >= ic_ok_since_ms + 250u) {
+                ic_ptt_down = true;
+                if (C.intercom_ptt) C.intercom_ptt(C.user, true);
+            }
+        } else if (ic_ok_down || ic_ptt_down) {
+            reset_ic_gesture();
+        }
         if (mic_owned) {
             size_t got = 0;
             int error = hal_audio_read(C.audio, mic_frame, sizeof(mic_frame), &got);

@@ -1,5 +1,7 @@
 // components/ui/presentation/include/presentation/ui_intercom.h
-// Independent LAN walkie-talkie page. LVGL-only; no network/audio dependency.
+// 1:1 intercom display state. Rendered in place on the XiaoZhi home page
+// (ui_xiaozhi.c) - there is no standalone page or screen switch. LVGL-only;
+// no network/audio dependency.
 #pragma once
 #include "presentation/ui_theme.h"
 #include "services/intercom_proto.h"
@@ -17,28 +19,24 @@ typedef enum {
     UI_IC_ERROR,
 } ui_intercom_state_t;
 
-typedef enum {
-    UI_IC_KEY_NONE = 0,
-    UI_IC_KEY_PTT_DOWN,   /* OK pressed  -> begin talk */
-    UI_IC_KEY_PTT_UP,     /* OK released -> end talk */
-    UI_IC_KEY_BACK,       /* UP long     -> leave page */
-} ui_intercom_key_t;
-
-/* Create the page. All calls require LVGL context. */
-void ui_intercom_open(void);
-void ui_intercom_close(void);
+/* All calls below require the LVGL lock. */
+void ui_intercom_open(void);            /* home page enters intercom mode */
+void ui_intercom_close(void);           /* home page returns to chat layout */
 bool ui_intercom_active(void);
 
-/* Translate a physical key into an intent. The app layer executes side effects. */
-ui_intercom_key_t ui_intercom_key(int index, bool is_long, bool is_release);
-
-/* Render state from the network layer. `peer` may be NULL when offline. */
+/* Status/transcript fed by the network layer. `peer` may be NULL/empty. */
 void ui_intercom_set_state(ui_intercom_state_t state, const char *peer_nickname);
-/* Append/refresh the recent-voice list (index 0 newest). All entries fit on
- * one screen, so there is no scroll offset. */
+/* Replace the recent-voice list (index 0 = newest). Entries are rendered on
+ * the home page as text lines (speaker, mm:ss, duration or synced text). */
 void ui_intercom_show_history(const ic_history_item_t *items, size_t count);
-/* One-line transient status (e.g. "已发送", "对方在线"). */
+/* One-line transient status (e.g. "正在启动…"); empty clears it. */
 void ui_intercom_flash(const char *text);
+
+/* Read-only view for the home page renderer. */
+ui_intercom_state_t ui_intercom_state(void);
+const char *ui_intercom_peer(void);
+const char *ui_intercom_flash_text(void);
+const ic_history_item_t *ui_intercom_history(size_t *count);
 
 #ifdef __cplusplus
 }

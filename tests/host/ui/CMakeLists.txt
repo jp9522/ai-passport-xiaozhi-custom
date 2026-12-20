@@ -17,6 +17,7 @@ add_executable(render_ui render_ui.c
     "${PRESENTATION}/src/ui_licenses.c" "${PRESENTATION}/src/font_notices.c"
     "${PRESENTATION}/src/ui_game.c" "${PRESENTATION}/src/bobo_art.c" "${SERVICES}/src/dodge.c"
     "${PRESENTATION}/src/ui_plays.c" "${SERVICES}/src/answer_content.c"
+    "${PRESENTATION}/src/ui_intercom.c" "${SERVICES}/src/intercom_proto.c"
     "${PASSPORT_FONT_DIR}/ui_font_body.c" "${PASSPORT_FONT_DIR}/ui_font_title.c"
     "${PASSPORT_FONT_DIR}/ui_font_answer.c" "${PRESENTATION}/src/lv_font_cn_16.c"
     "${PRESENTATION}/src/lv_font_cn_24.c")
@@ -183,6 +184,7 @@ target_sources(test_xiaozhi_ui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/native_speak
 get_target_property(xz_sources test_plays_navigation SOURCES)
 list(REMOVE_ITEM xz_sources test_plays_navigation.c)
 target_sources(test_xiaozhi_ui PRIVATE ${xz_sources} "${PRESENTATION}/src/ui_xiaozhi.c"
+    "${PRESENTATION}/src/ui_intercom.c" "${SERVICES}/src/intercom_proto.c"
     "${PRESENTATION}/src/ui_voice_base.c")
 get_target_property(xz_includes test_plays_navigation INCLUDE_DIRECTORIES)
 target_include_directories(test_xiaozhi_ui PRIVATE ${xz_includes} "${REPO}/components/platform/xiaozhi/include")
@@ -286,7 +288,8 @@ target_sources(test_wake_boot PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/platform_disp
     "${PRESENTATION}/src/ui_selftest.c")
 target_include_directories(test_wake_boot PRIVATE "${REPO}/components/platform/platform_esp32/include")
 
-add_executable(test_boot_ui test_boot_ui.c "${PRESENTATION}/src/ui_boot.c" "${PRESENTATION}/src/ui_xiaozhi.c" ${xz_sources})
+add_executable(test_boot_ui test_boot_ui.c "${PRESENTATION}/src/ui_boot.c" "${PRESENTATION}/src/ui_xiaozhi.c"
+    "${PRESENTATION}/src/ui_intercom.c" "${SERVICES}/src/intercom_proto.c" ${xz_sources})
 target_include_directories(test_boot_ui PRIVATE ${xz_includes} "${REPO}/components/platform/xiaozhi/include")
 target_compile_options(test_boot_ui PRIVATE -UNDEBUG)
 target_link_libraries(test_boot_ui PRIVATE lvgl m ZLIB::ZLIB)
