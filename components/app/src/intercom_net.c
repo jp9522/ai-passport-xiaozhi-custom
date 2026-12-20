@@ -215,11 +215,10 @@ static void emit(void *ctx, uint8_t type, const uint8_t *payload,
 static void pin_wifi_channel(ic_net_t *n, uint32_t t) {
     if ((uint32_t)(t - n->last_chan_chk_ms) < 500u) return;
     n->last_chan_chk_ms = t;
-    wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        ESP_LOGW(TAG, "对讲期间意外连入 AP %s，主动断开", (const char *)ap.ssid);
-        esp_wifi_disconnect();
-    }
+    /* Auto-connect is already disabled in wifi_now_up() (RAM storage + empty
+     * STA config), so an AP association cannot happen. Only verify the home
+     * channel; avoid esp_wifi_sta_get_ap_info() here because it logs a
+     * "Haven't to connect..." warning every call when no AP is joined. */
     uint8_t prim = 0;
     wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
     if (esp_wifi_get_channel(&prim, &sec) == ESP_OK && prim != IC_WIFI_CHANNEL) {
@@ -361,10 +360,8 @@ static void intercom_task(void *arg) {
             uint8_t prim = 0;
             wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
             (void)esp_wifi_get_channel(&prim, &sec);
-            wifi_ap_record_t ap;
-            bool ap_joined = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
-            ESP_LOGI(TAG, "状态: 信道=%u 连AP=%d 在线=%d tx=%u rx=%u drop=%u err=%u",
-                     (unsigned)prim, ap_joined ? 1 : 0, online ? 1 : 0,
+            ESP_LOGI(TAG, "状态: 信道=%u 在线=%d tx=%u rx=%u drop=%u err=%u",
+                     (unsigned)prim, online ? 1 : 0,
                      (unsigned)n->session.frames_tx, (unsigned)n->session.frames_rx,
                      (unsigned)n->session.frames_dropped, (unsigned)n->tx_errors);
         }

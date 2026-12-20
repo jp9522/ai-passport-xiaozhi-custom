@@ -1290,14 +1290,38 @@ static void intercom_button(int index, hal_btn_event_t e) {
 static void intercom_open(void *user) {
     (void)user;
     if (s_intercom_active) return;
-    /* Take exclusive audio and configure 16 kHz mono for voice. */
-    if (!s_audio_owner || xSemaphoreTake(s_audio_owner, pdMS_TO_TICKS(500)) != pdTRUE) {
-        ESP_LOGW(TAG, "对讲无法获取音频占用");
+
+    /* Keep BLE parked for the whole intercom session. XiaoZhi's exit path
+     * calls resume_radio -> NimBLE/controller re-init, which takes the
+     * DMA-capable RAM the Wi-Fi driver needs; esp_wifi_init then fails with
+     * ESP_ERR_NO_MEM (257) and ESP-NOW never comes up. */
+    app_plays_radio_hold(true);
+    if (!platform_ble_voice_pause()) ESP_LOGW(TAG, "对讲前暂停 BLE 失败（蓝牙仍占用内存）");
+
+    /* Stop XiaoZhi first and wait for it to release audio + Wi-Fi before we
+     * claim the audio mutex. If XiaoZhi is mid-listen/speak it still owns the
+     * mutex; taking it with a 500 ms timeout alone made the first long-press
+     * silently do nothing. Bounded wait (2 s) so a stuck worker can't hang. */
+    xiaozhi_stop();
+    bool audio_taken = false;
+    for (int i = 0; i < 100; ++i) {
+        if (xiaozhi_stopped() && s_audio_owner &&
+            xSemaphoreTake(s_audio_owner, 0) == pdTRUE) { audio_taken = true; break; }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (!audio_taken) {
+        ESP_LOGW(TAG, "对讲无法获取音频占用（小智未释放）");
+        app_plays_radio_hold(false);
+        (void)platform_ble_voice_resume();
+        (void)app_plays_reopen_xiaozhi();
         return;
     }
     if (audio_service_configure(&s_au, IC_PCM_RATE, 16, 1) != 0) {
         xSemaphoreGive(s_audio_owner);
         ESP_LOGW(TAG, "对讲音频配置失败");
+        app_plays_radio_hold(false);
+        (void)platform_ble_voice_resume();
+        (void)app_plays_reopen_xiaozhi();
         return;
     }
     s_ic_owns_audio = true;
@@ -1327,18 +1351,6 @@ static void intercom_open(void *user) {
     s_ic_pending_start = true;
     s_ic_started_once = false;
     s_ic_cancel = false;
-
-    /* Keep BLE parked for the whole intercom session. XiaoZhi's exit path
-     * calls resume_radio -> NimBLE/controller re-init, which takes the
-     * DMA-capable RAM the Wi-Fi driver needs; esp_wifi_init then fails with
-     * ESP_ERR_NO_MEM (257) and ESP-NOW never comes up. */
-    app_plays_radio_hold(true);
-    if (!platform_ble_voice_pause()) ESP_LOGW(TAG, "对讲前暂停 BLE 失败（蓝牙仍占用内存）");
-
-    /* Stop XiaoZhi first: its worker deinitializes Wi-Fi on exit. ESP-NOW
-     * owns Wi-Fi afterwards, so we must wait for xiaozhi_stopped() before
-     * bringing it up (done in the idle hook via ic_start_network). */
-    xiaozhi_stop();
 
     if (platform_lvgl_lock(200)) {
         ui_intercom_open();
