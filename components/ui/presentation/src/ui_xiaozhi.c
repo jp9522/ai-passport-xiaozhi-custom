@@ -23,7 +23,7 @@ static const lv_image_dsc_t install_wechat_code = {
   .data_size = sizeof wechat_code, .data = wechat_code
 };
 enum { MENU_WIFI, MENU_VOLUME, MENU_INTERRUPT, MENU_AGENT, MENU_BRIGHTNESS, MENU_SLEEP,
-       MENU_INTERCOM, MENU_INSTALL, MENU_UPDATE, MENU_RETURN };
+       MENU_INTERCOM, MENU_STYLE, MENU_INSTALL, MENU_UPDATE, MENU_RETURN };
 typedef struct {
   unsigned action;
   const char *label, *icon;
@@ -36,6 +36,7 @@ static const setting_item_t settings_items[] = {
   {MENU_BRIGHTNESS, XZ_T("Brightness", "屏幕亮度"), LV_SYMBOL_EYE_OPEN},
   {MENU_SLEEP, XZ_T("Auto Sleep", "休眠时间"), LV_SYMBOL_POWER},
   {MENU_INTERCOM, XZ_T("Walkie-Talkie", "局域网对讲"), LV_SYMBOL_BLUETOOTH},
+  {MENU_STYLE, XZ_T("Style", "形象"), LV_SYMBOL_IMAGE},
 #if XZ_INSTALLER_ENTRY_ENABLED
   {MENU_INSTALL, XZ_T("Switch Play", "小程序/App 装玩法"), LV_SYMBOL_DOWNLOAD},
 #endif
@@ -629,7 +630,7 @@ static void render(void) {
   center(X.message);
   message_text(X.view.detail);
   control(primary_action(X.view.phase), 0, 3, 276);
-  control(XZ_T("Style", "形象"), 1, 3, 276);
+  control(XZ_T("Intercom", "对讲"), 1, 3, 276);
   control(XZ_T("Menu", "菜单"), 2, 3, 276);
 }
 void ui_xiaozhi_open(const xz_view_t *v, const companion_portrait_t *art) {
@@ -834,9 +835,10 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
     bool cancel_brightness = previous == BRIGHTNESS;
     unsigned menu = settings_menu();
     X.page = value_page() || previous == INTERRUPT_MODE || previous == HELP ||
-             previous == CHAT ? MENU : CHAT;
+             previous == APPEARANCE || previous == CHAT ? MENU : CHAT;
     X.selection = previous == VOLUME || previous == BRIGHTNESS || previous == SLEEP_TIME || previous == INTERRUPT_MODE ? menu :
-                  previous == HELP ? menu_row(MENU_AGENT) : previous == APPEARANCE ? 1 : 0;
+                  previous == HELP ? menu_row(MENU_AGENT) :
+                  previous == APPEARANCE ? menu_row(MENU_STYLE) : 0;
     X.setting_error = false;
     render();
     return cancel_brightness ? UI_XZ_BRIGHTNESS_CANCEL : UI_XZ_NONE;
@@ -894,8 +896,8 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
       return UI_XZ_AVATAR;
     }
     if (key == UI_PLAY_OK) {
-      X.page = CHAT;
-      X.selection = 1;
+      X.page = MENU;
+      X.selection = menu_row(MENU_STYLE);
       render();
     }
     return UI_XZ_NONE;
@@ -925,6 +927,11 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
       X.setting_error = false;
       if (s == MENU_UPDATE) return begin_update_check();
       if (s == MENU_INTERCOM) return UI_XZ_INTERCOM;
+      if (s == MENU_STYLE) {
+        X.page = APPEARANCE;
+        render();
+        return UI_XZ_NONE;
+      }
       if (XZ_INSTALLER_ENTRY_ENABLED && s == MENU_INSTALL) {
         X.page = INSTALL_GUIDE;
         X.installer_from_welcome = false;
@@ -946,7 +953,9 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
       X.page = MENU;
       X.selection = 0;
     } else if (X.selection == 1) {
-      X.page = APPEARANCE;
+      /* Chat page's middle button is the 1:1 intercom entry; the avatar
+       * picker moved into the settings menu (MENU_STYLE). */
+      return UI_XZ_INTERCOM;
     } else if (X.view.phase == XZ_RECONNECT_WIFI)
       return UI_XZ_WIFI;
     else if (X.view.phase == XZ_SETUP)

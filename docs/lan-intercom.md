@@ -6,7 +6,8 @@ An independent walkie-talkie page added to the `arraylee/ai-passport-xiaozhi-cus
 
 Two AI Passport devices talk to each other in **half-duplex** mode over **ESP-NOW** (Espressif's 2.4 GHz private protocol) — **no router, no provisioning, no cloud, no PC, no server**. Like a real walkie-talkie: open the intercom page and the devices discover each other automatically. Only one side speaks at a time. Hold OK to talk, release to send and start receiving.
 
-- **Entry**: XiaoZhi settings menu -> "Walkie-Talkie".
+- **Entry (XiaoZhi chat page)**: the middle bottom button "Intercom" (previously "Style") — select it with Up/Down and press OK to open the 1:1 intercom directly. The avatar picker moved to the XiaoZhi settings menu -> "Style".
+- **Entry (networked)**: XiaoZhi settings menu -> "Walkie-Talkie". Also long-press UP on the welcome/setup/error pages (network-free entry, see below).
 - **Exit**: long-press UP on the intercom page to return to the XiaoZhi conversation.
 - **Fully off-network**: voice PCM and synchronized text travel directly between the two devices, through no network equipment and never to the Internet.
 
