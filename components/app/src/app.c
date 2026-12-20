@@ -108,6 +108,10 @@ static bool note_portal_activity(void) {
 #if PERIPH_DISPLAY
 #include "presentation/ui_profile.h"
 #include "presentation/ui_xiaozhi.h"
+#include "presentation/ui_intercom.h"
+#include "app/intercom_net.h"
+#include "services/intercom_proto.h"
+#include "services/intercom_session.h"
 #include "presentation/ui_album.h"
 #include "presentation/ui_game.h"
 #include "presentation/ui_reward.h"
@@ -1190,6 +1194,201 @@ static void on_dock_action(int id, void *user) {
     }
 }
 
+/* ---------------- LAN walkie-talkie (independent overlay) ---------------- */
+#if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
+static volatile bool s_intercom_active;
+static volatile bool s_ic_owns_audio;
+static uint32_t s_ic_error_until;        /* socket/bind failure: auto-close deadline */
+static ic_history_t s_ic_history;
+static size_t  s_ic_hist_scroll;          /* index of newest visible row */
+static unsigned s_ic_phrase_idx;
+static char    s_ic_peer_nick[IC_NICK_MAX];
+static const char *const IC_PHRASES[] = {
+    "在吗？", "出发吧", "马上到", "收到", "听不清", "稍等"
+};
+#define IC_PHRASE_COUNT (sizeof IC_PHRASES / sizeof IC_PHRASES[0])
+
+static void ic_refresh_ui(void) {
+    if (!platform_lvgl_lock(100)) return;
+    /* The ring buffer is not stored newest-first physically, so build a
+     * sorted view before handing it to the page. */
+    ic_history_item_t sorted[IC_HISTORY_MAX];
+    for (size_t i = 0; i < s_ic_history.count; ++i) {
+        const ic_history_item_t *it = ic_history_get(&s_ic_history, i);
+        if (it) sorted[i] = *it;
+    }
+    ui_intercom_show_history(s_ic_history.count ? sorted : NULL,
+                             s_ic_history.count, s_ic_hist_scroll);
+    platform_lvgl_unlock();
+}
+
+/* net task -> UI: a voice/text message completed. */
+static void ic_on_message(void *ctx, ic_direction_t dir, const char *text,
+                          uint16_t duration_ms, bool peer_online) {
+    (void)ctx;
+    ic_history_item_t item;
+    memset(&item, 0, sizeof item);
+    item.seq = (uint16_t)s_ic_history.count;
+    item.device_id = 0;
+    item.ts_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    item.duration_ms = duration_ms;
+    item.dir = dir;
+    ic_text_copy(item.text, sizeof item.text, text ? text : "（语音）");
+    ic_history_push(&s_ic_history, &item);
+    s_ic_hist_scroll = 0;
+    ic_refresh_ui();
+    (void)peer_online;
+}
+
+/* net task -> UI: connection/PTT state changed. */
+static void ic_on_state(void *ctx, ic_net_state_t st) {
+    (void)ctx;
+    if (st == IC_NET_CONNECTED || st == IC_NET_TALKING || st == IC_NET_LISTENING) {
+        intercom_net_peer_nickname(s_ic_peer_nick, sizeof s_ic_peer_nick);
+    } else {
+        s_ic_peer_nick[0] = '\0';
+    }
+    if (!platform_lvgl_lock(100)) return;
+    ui_intercom_state_t ui_st;
+    switch (st) {
+        case IC_NET_CONNECTED: ui_st = UI_IC_CONNECTED; break;
+        case IC_NET_TALKING:   ui_st = UI_IC_TALKING;   break;
+        case IC_NET_LISTENING: ui_st = UI_IC_LISTENING; break;
+        case IC_NET_ERROR:     ui_st = UI_IC_ERROR;     break;
+        default:               ui_st = UI_IC_SEARCHING; break;
+    }
+    ui_intercom_set_state(ui_st,
+        (st == IC_NET_SEARCHING || st == IC_NET_ERROR) ? NULL : s_ic_peer_nick);
+    platform_lvgl_unlock();
+}
+
+static void intercom_button(int index, hal_btn_event_t e) {
+    ui_intercom_key_t k = ui_intercom_key(index, e == HAL_BTN_LONG,
+                                          e == HAL_BTN_RELEASE);
+    switch (k) {
+        case UI_IC_KEY_PTT_DOWN:
+            intercom_net_ptt(true);
+            break;
+        case UI_IC_KEY_PTT_UP:
+            intercom_net_ptt(false);
+            break;
+        case UI_IC_KEY_PHRASE:
+            if (e == HAL_BTN_CLICK) {
+                s_ic_phrase_idx = (s_ic_phrase_idx + 1) % IC_PHRASE_COUNT;
+                if (platform_lvgl_lock(100)) {
+                    ui_intercom_show_phrase(IC_PHRASES[s_ic_phrase_idx]);
+                    platform_lvgl_unlock();
+                }
+            } else if (e == HAL_BTN_LONG) {
+                /* long UP = send the currently chosen phrase */
+                intercom_net_send_text(IC_PHRASES[s_ic_phrase_idx]);
+                if (platform_lvgl_lock(100)) {
+                    ui_intercom_flash("已发送短语");
+                    platform_lvgl_unlock();
+                }
+            }
+            break;
+        case UI_IC_KEY_HISTORY:
+            if (e == HAL_BTN_CLICK && s_ic_history.count > 0) {
+                s_ic_hist_scroll = (s_ic_hist_scroll + 1) % s_ic_history.count;
+                ic_refresh_ui();
+            }
+            break;
+        case UI_IC_KEY_BACK:
+            if (intercom_net_running()) intercom_net_stop();
+            else s_ic_error_until = 0;   /* error page: close next idle tick */
+            break;
+        default: break;
+    }
+}
+
+/* Called from the plays worker (open_intercom callback), LVGL lock NOT held. */
+static void intercom_open(void *user) {
+    (void)user;
+    if (s_intercom_active) return;
+    /* Take exclusive audio and configure 16 kHz mono for voice. */
+    if (!s_audio_owner || xSemaphoreTake(s_audio_owner, pdMS_TO_TICKS(500)) != pdTRUE) {
+        ESP_LOGW(TAG, "对讲无法获取音频占用");
+        return;
+    }
+    if (audio_service_configure(&s_au, IC_PCM_RATE, 16, 1) != 0) {
+        xSemaphoreGive(s_audio_owner);
+        ESP_LOGW(TAG, "对讲音频配置失败");
+        return;
+    }
+    s_ic_owns_audio = true;
+
+    ic_history_init(&s_ic_history);
+    s_ic_hist_scroll = 0;
+    s_ic_phrase_idx = 0;
+    s_ic_peer_nick[0] = '\0';
+
+    uint8_t mac[6];
+    uint32_t self_id = 0x5A5A0000u;
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
+        self_id = (uint32_t)mac[3] << 24 | (uint32_t)mac[4] << 16 |
+                  (uint32_t)mac[5] << 8 | 0x5Au;
+    }
+    char nick[IC_NICK_MAX] = "Passport";
+    if (s_profile.name[0]) ic_text_copy(nick, sizeof nick, s_profile.name);
+
+    intercom_net_config_t cfg = {
+        .audio = s_au.audio,
+        .self_id = self_id,
+        .nickname = nick,
+        .on_message = ic_on_message,
+        .on_state = ic_on_state,
+        .ctx = NULL,
+    };
+    if (!intercom_net_start(&cfg)) {
+        ESP_LOGE(TAG, "对讲网络启动失败（端口被占用）");
+        if (platform_lvgl_lock(100)) {
+            ui_intercom_open();
+            ui_intercom_set_state(UI_IC_ERROR, NULL);
+            ui_intercom_flash("端口占用，请稍后重试");
+            platform_lvgl_unlock();
+        }
+        s_intercom_active = true;
+        s_ic_error_until = (uint32_t)(esp_timer_get_time() / 1000) + 3000;
+        return;
+    }
+    s_intercom_active = true;
+    s_ic_error_until = 0;
+
+    /* Stop XiaoZhi cloud voice so it releases network/audio resources. */
+    xiaozhi_stop();
+
+    if (platform_lvgl_lock(200)) {
+        ui_intercom_open();
+        ui_intercom_set_state(UI_IC_SEARCHING, NULL);
+        ui_intercom_show_phrase(IC_PHRASES[s_ic_phrase_idx]);
+        ic_refresh_ui();
+        platform_lvgl_unlock();
+    }
+    ESP_LOGI(TAG, "局域网对讲已开启");
+}
+
+/* Called from app main loop after the net task signals it has stopped. */
+static void intercom_finalize(void) {
+    if (!s_intercom_active) return;
+    s_intercom_active = false;
+    intercom_net_stop();
+    if (s_ic_owns_audio) {
+        (void)hal_audio_set_out_mute(s_au.audio, false);
+        xSemaphoreGive(s_audio_owner);
+        s_ic_owns_audio = false;
+    }
+    if (platform_lvgl_lock(200)) {
+        ui_intercom_close();
+        platform_lvgl_unlock();
+    }
+    /* Restore the XiaoZhi page after the intercom overlay. */
+    app_plays_reopen_xiaozhi();
+    ESP_LOGI(TAG, "局域网对讲已关闭");
+}
+
+#endif // PERIPH_BUTTON && PERIPH_AUDIO
+
 #if PERIPH_BUTTON
 // 原始按键转发:仅在游戏进行中把 上=0/下=1/确定=2 喂给游戏。
 // 运行在 iot_button 任务:只调用线程安全的 ui_game_key(仅置标志位)。
@@ -1205,6 +1404,12 @@ static void on_btn_raw(int index, hal_btn_event_t e, void *user) {
     bool cancelled_sleep = atomic_exchange(&s_sleep_preparing, false);
     taskEXIT_CRITICAL(&s_power_guard);
     if (cancelled_sleep) app_plays_cancel_sleep();
+#if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
+    if (s_intercom_active) {
+        if (index >= 0 && index < 3) intercom_button(index, e);
+        return;   // 对讲页独占按键:PTT 需要 PRESS/RELEASE/LONG 原始事件
+    }
+#endif
     if (s_button_guide_active) {
         if (e == HAL_BTN_PRESS && index >= 0 && index < 3) s_button_guide_exit = true;
         return;   // 扫码页吞掉本次功能键；右侧任意按键均可进入主页
@@ -1866,6 +2071,19 @@ static void idle_check_cb(void *arg) {
     (void)arg;
 #if PERIPH_DISPLAY && PERIPH_BLE
     profile_ui_flush_pending();
+#endif
+#if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
+    /* Intercom owns the screen: keep the device awake and finalize when the
+     * net task has exited after the user pressed Back. */
+    if (s_intercom_active) {
+        note_activity();
+        uint32_t now_ic = (uint32_t)(esp_timer_get_time() / 1000);
+        if (!intercom_net_running() &&
+            (s_ic_error_until == 0 || (int32_t)(now_ic - s_ic_error_until) >= 0)) {
+            intercom_finalize();
+        }
+        return;
+    }
 #endif
     static uint16_t hb;                       // 心跳:每 ~60s(240×250ms)打一次堆,盯运行期泄漏/碎片
     if (++hb >= 240) { hb = 0; log_heap("hb-60s"); }
@@ -2996,6 +3214,9 @@ void app_run(void) {
     plays_config.preview_brightness = plays_preview_brightness;
     plays_config.get_sleep_minutes = plays_get_sleep_minutes;
     plays_config.set_sleep_minutes = plays_set_sleep_minutes;
+#if defined(PERIPH_BUTTON) && PERIPH_BUTTON && defined(PERIPH_AUDIO) && PERIPH_AUDIO
+    plays_config.open_intercom = intercom_open;
+#endif
 #if PERIPH_BLE
     plays_config.identity = s_id;
     plays_config.game_result = on_game_result;

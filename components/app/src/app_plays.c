@@ -319,6 +319,9 @@ static void button(const play_event_t *event) {
             xz_update_next = xz_restart && check;
             xz_setup = false;
         }
+        else if (action == UI_XZ_INTERCOM) {
+            if (C.open_intercom) C.open_intercom(C.user);
+        }
         else if (action == UI_XZ_TALK) xiaozhi_talk();
         else if (action == UI_XZ_RADIO_PREV || action == UI_XZ_RADIO_NEXT) xiaozhi_radio_step(action == UI_XZ_RADIO_PREV ? -1 : 1);
         else if (action == UI_XZ_BEGIN_SETUP) xiaozhi_begin_setup();
@@ -627,6 +630,22 @@ bool app_plays_open_xiaozhi(int best) {
     if (post(EVENT_SELECT, UI_PLAY_XIAOZHI, 0)) return true;
     ui_plays_close();
     return false;
+}
+// Called after an independent overlay (e.g. LAN intercom) returned the
+// screen. Re-publish the XiaoZhi page and restart its worker. The plays mode
+// never changed, so no launch/generation flow is needed.
+bool app_plays_reopen_xiaozhi(void) {
+    if (atomic_load(&active) != UI_PLAY_XIAOZHI) return false;
+    if (!platform_lvgl_lock(300)) return false;
+    xz_view_t view;
+    xiaozhi_snapshot(&view);
+    ui_xiaozhi_open(&view, companion_avatar(view.avatar));
+    platform_lvgl_unlock();
+    xz_restart = true;
+    xz_leaving = false;
+    xz_update_next = false;
+    xz_setup = false;
+    return true;
 }
 bool app_plays_voice_busy(void) {
     if (atomic_load(&active) != UI_PLAY_XIAOZHI) return false;

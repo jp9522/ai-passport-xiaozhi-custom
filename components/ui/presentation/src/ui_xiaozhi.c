@@ -23,7 +23,7 @@ static const lv_image_dsc_t install_wechat_code = {
   .data_size = sizeof wechat_code, .data = wechat_code
 };
 enum { MENU_WIFI, MENU_VOLUME, MENU_INTERRUPT, MENU_AGENT, MENU_BRIGHTNESS, MENU_SLEEP,
-       MENU_INSTALL, MENU_UPDATE, MENU_RETURN };
+       MENU_INTERCOM, MENU_INSTALL, MENU_UPDATE, MENU_RETURN };
 typedef struct {
   unsigned action;
   const char *label, *icon;
@@ -35,6 +35,7 @@ static const setting_item_t settings_items[] = {
   {MENU_AGENT, XZ_T("Agent Setup", "智能体设置"), LV_SYMBOL_SETTINGS},
   {MENU_BRIGHTNESS, XZ_T("Brightness", "屏幕亮度"), LV_SYMBOL_EYE_OPEN},
   {MENU_SLEEP, XZ_T("Auto Sleep", "休眠时间"), LV_SYMBOL_POWER},
+  {MENU_INTERCOM, XZ_T("Walkie-Talkie", "局域网对讲"), LV_SYMBOL_BLUETOOTH},
 #if XZ_INSTALLER_ENTRY_ENABLED
   {MENU_INSTALL, XZ_T("Switch Play", "小程序/App 装玩法"), LV_SYMBOL_DOWNLOAD},
 #endif
@@ -906,6 +907,7 @@ ui_xz_action_t ui_xiaozhi_key(ui_play_key_t key, unsigned *avatar) {
       X.selection = 0;
       X.setting_error = false;
       if (s == MENU_UPDATE) return begin_update_check();
+      if (s == MENU_INTERCOM) return UI_XZ_INTERCOM;
       if (XZ_INSTALLER_ENTRY_ENABLED && s == MENU_INSTALL) {
         X.page = INSTALL_GUIDE;
         X.installer_from_welcome = false;

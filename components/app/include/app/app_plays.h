@@ -32,11 +32,16 @@ typedef struct {
     void *user;
     // The Wi-Fi form calls this on a scan or submission before starting I/O.
     bool (*portal_activity)(void);
+    // User selected "LAN walkie-talkie" from the XiaoZhi settings menu.
+    // Called from the plays worker (outside the LVGL lock); the app layer
+    // stops XiaoZhi, takes over the screen and starts the intercom page.
+    void (*open_intercom)(void *user);
 } app_plays_config_t;
 
 bool app_plays_init(const app_plays_config_t *config);
 bool app_plays_open(int best); // LVGL context/lock required; does no IO.
 bool app_plays_open_xiaozhi(int best); // Same lock contract; queues normal startup.
+bool app_plays_reopen_xiaozhi(void);   // Re-publish XiaoZhi page after an overlay returns.
 bool app_plays_active(void);
 bool app_plays_clicker_active(void);
 bool app_plays_voice_busy(void);
