@@ -267,6 +267,17 @@ static void intercom_task(void *arg) {
             memcpy(addr, src, IC_PEER_ID_LEN);
             uint8_t type = ic_session_on_frame(&n->session, &f, addr, t);
 
+            /* Token handshake: a talk request only grants us the listening
+             * side; the requester cannot start capturing until it receives
+             * PTT_GRANT. Reply immediately (idempotent: re-sent REQ while
+             * listening re-acks, so a lost GRANT just recovers). */
+            if (type == IC_T_PTT_REQ && ic_turn_is_listening(&n->session.turn)) {
+                send_turn(n, IC_T_PTT_GRANT);
+                ESP_LOGI(TAG, "收到对端通话请求，回复 GRANT");
+            } else if (type == IC_T_PTT_GRANT || type == IC_T_PTT_RELEASE) {
+                ESP_LOGI(TAG, "收到 %s", type == IC_T_PTT_GRANT ? "GRANT" : "RELEASE");
+            }
+
             if (type == IC_T_PCM && ic_turn_is_listening(&n->session.turn)) {
                 size_t usable = f.payload_len - (f.payload_len % 2u);
                 if (usable && n->cfg.audio) {

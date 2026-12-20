@@ -1266,9 +1266,11 @@ static void intercom_button(int index, hal_btn_event_t e) {
                                           e == HAL_BTN_RELEASE);
     switch (k) {
         case UI_IC_KEY_PTT_DOWN:
+            ESP_LOGI(TAG, "对讲 PTT 按下");
             intercom_net_ptt(true);
             break;
         case UI_IC_KEY_PTT_UP:
+            ESP_LOGI(TAG, "对讲 PTT 松开");
             intercom_net_ptt(false);
             break;
         case UI_IC_KEY_BACK:
@@ -1363,6 +1365,7 @@ static void ic_start_network(void) {
     }
     s_ic_started_once = true;
     if (platform_lvgl_lock(100)) {
+        ui_intercom_flash("");           /* clear "正在启动…" once the link is up */
         ui_intercom_set_state(UI_IC_SEARCHING, NULL);
         platform_lvgl_unlock();
     }
